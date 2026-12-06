@@ -14,8 +14,9 @@ from transformers import get_linear_schedule_with_warmup
 
 from ..common import canonical, digest, file_hash, read_json, read_rows, write_json, write_rows
 from ..data import render, tokenizer_for, training_example
-from ..model import (LOOPED_VARIANTS, adapter_parameters, bypass_adapters, environment, gate_stats,
-                     load_adapter, load_model, require_gpu, save_adapter, set_active_loops, set_knockout)
+from ..model import (LOOPED_VARIANTS, adapter_parameters, bypass_adapters, collect_gate_traces,
+                     environment, gate_stats, load_adapter, load_model, require_gpu, save_adapter,
+                     set_active_loops, set_knockout)
 from ..train import optimizer_for
 from .data import forbidden_prompts, split_rows, split_size, stream, summary
 from .runtime import checkpoint_step, provenance, verify_checkpoint_sha
@@ -65,6 +66,62 @@ def loss_for(model, tokenizer, row, task):
         raise ValueError(f"Invalid solver example {row.get('id')}") from error
 
 
+def _train_loops(cfg, seed, step, row, task):
+    max_loops = int(cfg.get("max_extra_loops", 1))
+    need = 1 if task == "state" else min(max_loops, row["depth"] - 1)
+    if cfg.get("train_loop_schedule", "matched") != "overshoot":
+        return need
+    train_max = int(cfg.get("train_max_loops", max_loops))
+    if need >= train_max:
+        return train_max
+    rng = random.Random(f"{cfg['data_seed']}:{seed}:{step}:{row['id']}:{task}")
+    return need if rng.random() < 0.5 else rng.randint(need + 1, train_max)
+
+
+def _summarize_step_traces(adapters, loops=None):
+    if not adapters or not adapters[0].last_step_betas:
+        return []
+    total = len(adapters[0].last_step_betas)
+    stride = loops if loops is not None and loops > 0 else total
+    if total % stride != 0:
+        stride = total
+    summary = []
+    for t in range(stride):
+        vals = [float(a.last_step_betas[pos]) for a in adapters for pos in range(t, len(a.last_step_betas), stride)]
+        summary.append(sum(vals) / len(vals))
+    return summary
+
+
+def _mean_beta_tensor(adapters):
+    betas = [b for a in adapters for b in a.last_step_betas]
+    if not betas:
+        return None
+    return sum(betas) / len(betas)
+
+
+def anchor_kl_nll_and_beta(model, row, *, keep_grad=False):
+    tokens = row["tokens"]
+    example = (tokens, list(range(len(tokens) - 1)), tokens[1:])
+    with bypass_adapters(model):
+        with torch.no_grad():
+            base, _ = logits_for(model, example)
+    with collect_gate_traces(model, keep_grad=keep_grad) as adapters:
+        student, labels = logits_for(model, example)
+        if keep_grad:
+            beta_mean = _mean_beta_tensor(adapters)
+            beta_by_step = None
+        else:
+            beta_by_step = _summarize_step_traces(adapters)
+            beta_mean = (sum(beta_by_step) / len(beta_by_step)) if beta_by_step else None
+    kl_loss = torch.nn.functional.kl_div(
+        student.log_softmax(dim=-1),
+        base.softmax(dim=-1),
+        reduction="batchmean",
+    )
+    nll = torch.nn.functional.cross_entropy(student, labels)
+    return kl_loss, nll, beta_mean, beta_by_step
+
+
 def anchor_kl_and_nll(model, row):
     tokens = row["tokens"]
     example = (tokens, list(range(len(tokens) - 1)), tokens[1:])
@@ -85,13 +142,23 @@ def anchor_kl_and_nll(model, row):
 def evaluate_anchor_retention(model, anchors):
     if not anchors:
         return None
-    kls, nlls = [], []
+    kls, nlls, beta_means, step_lists = [], [], [], []
     for row in anchors:
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=model.device.type == "cuda"):
-            kl_val, nll_val = anchor_kl_and_nll(model, row)
+            kl_val, nll_val, beta_mean, beta_steps = anchor_kl_nll_and_beta(model, row, keep_grad=False)
         kls.append(float(kl_val.item()))
         nlls.append(float(nll_val.item()))
-    return {"anchor_kl": sum(kls) / len(kls), "anchor_nll": sum(nlls) / len(nlls)}
+        if beta_mean is not None:
+            beta_means.append(float(beta_mean))
+        if beta_steps:
+            step_lists.append(beta_steps)
+    out = {"anchor_kl": sum(kls) / len(kls), "anchor_nll": sum(nlls) / len(nlls)}
+    if beta_means:
+        out["anchor_beta_mean"] = sum(beta_means) / len(beta_means)
+    if step_lists:
+        width = min(len(s) for s in step_lists)
+        out["anchor_beta_by_step"] = [sum(s[t] for s in step_lists) / len(step_lists) for t in range(width)]
+    return out
 
 
 @torch.inference_mode()
@@ -132,14 +199,30 @@ def score_cases(model, tokenizer, rows):
                  state=hits[3 * i], answer=hits[3 * i + 1], multi=hits[3 * i + 2]) for i, row in enumerate(rows)]
 
 
+def _trace_constrained_betas(model, tokenizer, rows, target, loops):
+    with collect_gate_traces(model.eval(), keep_grad=False) as adapters:
+        constrained(model.eval(), tokenizer, rows, targets=(target,))
+        return _summarize_step_traces(adapters, loops=loops)
+
+
 def _validate_solver(model, tokenizer, rows, cfg, *, anchor_val=None, base_anchor_nll=None):
     max_loops = int(cfg.get("max_extra_loops", 1))
-    if max_loops > 1:
-        set_active_loops(model, cfg, 1)
+    overshoot = cfg.get("train_loop_schedule", "matched") == "overshoot"
+    train_max = int(cfg.get("train_max_loops", max_loops))
+    if overshoot:
+        set_active_loops(model, cfg, train_max)
+        state_loops = multi_loops = train_max
+    else:
+        state_loops = 1
+        multi_loops = max_loops
+        if max_loops > 1:
+            set_active_loops(model, cfg, 1)
     state_hits = constrained(model.eval(), tokenizer, rows, targets=("state_prompt",))
-    if max_loops > 1:
+    state_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "state_prompt", state_loops) if overshoot else []
+    if not overshoot and max_loops > 1:
         set_active_loops(model, cfg, max_loops)
     multi_hits = constrained(model.eval(), tokenizer, rows, targets=("multi_prompt",))
+    multi_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "multi_prompt", multi_loops) if overshoot else []
     state_acc = sum(state_hits) / len(state_hits)
     multi_acc = sum(multi_hits) / len(multi_hits)
     out = {
@@ -148,6 +231,10 @@ def _validate_solver(model, tokenizer, rows, cfg, *, anchor_val=None, base_ancho
         "combined_accuracy": (state_acc + multi_acc) / 2,
         "gates": gate_stats(model, cfg),
     }
+    if state_beta_steps:
+        out["val_state_beta_by_step"] = state_beta_steps
+    if multi_beta_steps:
+        out["val_multi_beta_by_step"] = multi_beta_steps
     if anchor_val:
         ret = evaluate_anchor_retention(model.eval(), anchor_val)
         ratio = ret["anchor_nll"] / base_anchor_nll if base_anchor_nll else 1.0
@@ -211,7 +298,18 @@ def setup(cfg, variant, seed, *, dropout=None):
     return model, optimizer_for(model, cfg)
 
 
-def update(model, optimizer, scheduler, cfg, examples, objective, *, anchor_row=None, anchor_weight=0.0):
+def update(
+    model,
+    optimizer,
+    scheduler,
+    cfg,
+    examples,
+    objective,
+    *,
+    anchor_row=None,
+    anchor_weight=0.0,
+    anchor_beta_weight=0.0,
+):
     model.train()
     total = 0.0
     for row in examples:
@@ -221,12 +319,18 @@ def update(model, optimizer, scheduler, cfg, examples, objective, *, anchor_row=
             raise ValueError(f"Nonfinite loss: {row['id']}")
         (loss / len(examples)).backward()
         total += loss.item() / len(examples)
-    if anchor_row is not None and anchor_weight > 0:
+    if anchor_row is not None and (anchor_weight > 0 or anchor_beta_weight > 0):
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            kl_loss, _ = anchor_kl_and_nll(model, anchor_row)
-        if not torch.isfinite(kl_loss):
-            raise ValueError(f"Nonfinite anchor loss: {anchor_row['id']}")
+            if anchor_beta_weight > 0:
+                kl_loss, _, beta_mean, _ = anchor_kl_nll_and_beta(model, anchor_row, keep_grad=True)
+            else:
+                kl_loss, _ = anchor_kl_and_nll(model, anchor_row)
+                beta_mean = None
         weighted = anchor_weight * kl_loss
+        if beta_mean is not None and anchor_beta_weight > 0:
+            weighted = weighted + anchor_beta_weight * beta_mean
+        if not torch.isfinite(weighted):
+            raise ValueError(f"Nonfinite anchor loss: {anchor_row['id']}")
         weighted.backward()
         total += float(weighted.item())
     gradient = torch.nn.utils.clip_grad_norm_(adapter_parameters(model).values(), cfg["clip"], error_if_nonfinite=True)
@@ -248,8 +352,9 @@ def train(cfg, budget, *, smoke=False):
     validation = held["validation"]
     variants = variants_for(cfg)
     anchor_weight = float(cfg.get("anchor_kl_weight", 0.0))
-    anchors = split_rows(cfg, "anchor_train") if anchor_weight > 0 else []
-    anchor_val = split_rows(cfg, "anchor_validation")[:(4 if smoke else 32)] if anchor_weight > 0 else []
+    anchor_beta_weight = float(cfg.get("anchor_beta_weight", 0.0))
+    anchors = split_rows(cfg, "anchor_train") if (anchor_weight > 0 or anchor_beta_weight > 0) else []
+    anchor_val = split_rows(cfg, "anchor_validation")[:(4 if smoke else 32)] if (anchor_weight > 0 or anchor_beta_weight > 0) else []
     path = cfg["work_dir"] / ("phase1-smoke" if smoke else "solver")
     tokenizer = tokenizer_for(cfg)
     statistics = {}
@@ -262,6 +367,7 @@ def train(cfg, budget, *, smoke=False):
     total_samples = split_size(cfg, "train")
     v3_objective = bool(cfg.get("multi_template_train", False))
     max_loops = int(cfg.get("max_extra_loops", 1))
+    train_max_loops = int(cfg.get("train_max_loops", max_loops))
     for seed in cfg["seeds"][:1] if smoke else cfg["seeds"]:
         rows = list(stream(cfg, "train", seed, forbidden))
         manifest = read_json(cfg["work_dir"] / "data" / "manifest.json")
@@ -312,20 +418,21 @@ def train(cfg, budget, *, smoke=False):
                 second_task = "multi" if v3_objective else "answer"
 
                 def objective(row):
-                    if max_loops > 1:
-                        set_active_loops(model, cfg, 1)
+                    if max_loops > 1 or train_max_loops > 1:
+                        set_active_loops(model, cfg, _train_loops(cfg, seed, step, row, "state"))
                     l_state = loss_for(model, tokenizer, row, "state")
-                    if max_loops > 1:
-                        set_active_loops(model, cfg, min(max_loops, row["depth"] - 1))
+                    if max_loops > 1 or train_max_loops > 1:
+                        set_active_loops(model, cfg, _train_loops(cfg, seed, step, row, second_task))
                     l_second = loss_for(model, tokenizer, row, second_task)
-                    if max_loops > 1:
-                        set_active_loops(model, cfg, max_loops)
+                    if max_loops > 1 or train_max_loops > 1:
+                        set_active_loops(model, cfg, train_max_loops)
                     return (l_state + l_second) / 2
 
                 anchor_row = anchors[(step - 1) % len(anchors)] if anchors else None
                 loss, grad = update(model, optimizer, scheduler, cfg,
                                     rows[(step - 1) * size:step * size], objective,
-                                    anchor_row=anchor_row, anchor_weight=anchor_weight)
+                                    anchor_row=anchor_row, anchor_weight=anchor_weight,
+                                    anchor_beta_weight=anchor_beta_weight)
                 torch.cuda.synchronize()
                 seconds = time.monotonic() - t0
                 estimate = max(estimate, seconds)
@@ -513,8 +620,10 @@ def evaluate(cfg, budget, stage="solver"):
     ood = defaultdict(dict)
     ood_by_loop = defaultdict(dict)
     selected_gates = {}
+    gate_traces = {}
     eval_loops = [int(t) for t in cfg.get("eval_loop_counts", [])]
     max_loops = int(cfg.get("max_extra_loops", 1))
+    eval_default_loops = int(cfg.get("eval_default_loops", max_loops))
     for mode, variant, ko_mode in _eval_modes(variants):
         seeds = cfg["seeds"] if mode != "b0" else cfg["seeds"][:1]
         for seed in seeds:
@@ -530,7 +639,7 @@ def evaluate(cfg, budget, stage="solver"):
                     selected_gates[f"{variant}-{seed}"] = gate_stats(model, cfg)
             if variant != "b0":
                 knockout(model, cfg, ko_mode)
-                set_active_loops(model, cfg, max_loops)
+                set_active_loops(model, cfg, eval_default_loops)
             for split in ("ood", "test"):
                 source = held[split]
                 directory = cfg["work_dir"] / f"{stage}-eval" / mode / str(seed) / split
@@ -550,6 +659,17 @@ def evaluate(cfg, budget, stage="solver"):
                 if free is None:
                     return
                 report[f"{mode}-{seed}"][f"{split}_free"] = free_metrics(free)
+            if mode == variant and variant != "b3" and cfg.get("gate_mode", "scalar") == "state_gated":
+                set_active_loops(model, cfg, eval_default_loops)
+                anchor_sample = split_rows(cfg, "anchor_validation")[:16]
+                anchor_trace = evaluate_anchor_retention(model.eval(), anchor_sample) or {}
+                gate_traces[f"{variant}-{seed}"] = {
+                    "active_loops": eval_default_loops,
+                    "ood_state_beta_by_step": _trace_constrained_betas(model, tokenizer, held["ood"][:32], "state_prompt", eval_default_loops),
+                    "ood_multi_beta_by_step": _trace_constrained_betas(model, tokenizer, held["ood"][:32], "multi_prompt", eval_default_loops),
+                    "anchor_beta_mean": anchor_trace.get("anchor_beta_mean"),
+                    "anchor_beta_by_step": anchor_trace.get("anchor_beta_by_step", []),
+                }
             if eval_loops and mode in LOOPED_VARIANTS:
                 ood_rows = held["ood"]
                 loop_report = {}
@@ -563,7 +683,7 @@ def evaluate(cfg, budget, stage="solver"):
                         return
                     ood_by_loop[mode, t].update({(seed, row["id"]): row for row in l_rows})
                     loop_report[str(t)] = accuracy(l_rows)
-                set_active_loops(model, cfg, max_loops)
+                set_active_loops(model, cfg, eval_default_loops)
                 report[f"{mode}-{seed}"]["ood_loop_scaling"] = loop_report
             if mode in variants:
                 natural = journal(cfg["work_dir"] / f"{stage}-eval" / mode / str(seed) / "gsm-free",
@@ -617,8 +737,9 @@ def evaluate(cfg, budget, stage="solver"):
                 comparisons[f"state_{tag}_minus_trained_identity"] = paired(ood[variant], ood[id_variant], "state", draws, seed)
                 id_key = f"multi_{tag}_minus_trained_identity"
                 comparisons[id_key] = paired(ood[variant], ood[id_variant], "multi", draws, seed)
-            if len(eval_loops) >= 2 and (variant, eval_loops[0]) in ood_by_loop:
-                base_t, top_t = eval_loops[0], eval_loops[-1]
+            base_t = 1 if 1 in eval_loops else (eval_loops[0] if eval_loops else None)
+            if len(eval_loops) >= 2 and base_t is not None and (variant, base_t) in ood_by_loop:
+                top_t = eval_loops[-1]
                 comparisons[f"multi_{tag}_t{top_t}_minus_t{base_t}"] = paired(
                     ood_by_loop[variant, top_t], ood_by_loop[variant, base_t], "multi", draws, seed,
                 )
@@ -637,15 +758,18 @@ def evaluate(cfg, budget, stage="solver"):
         multi_passed = bool(primary_gate.get("multi_passed"))
         passed = winner is not None
 
-    write_json(result_path, {"status": "passed" if passed else "chưa đủ bằng chứng",
-                             "passed": passed, "winner_variant": winner,
-                             "assisted_passed": solver_passed, "multi_passed": multi_passed,
-                             "provenance": locked, "comparisons": comparisons,
-                             "gate_stats": selected_gates,
-                             "checkpoints": {f"{v}-{s}": str(p) for (v, s), p in picked.items()},
-                             "checkpoint_sha256": {f"{v}-{s}": file_hash(p / "adapter.safetensors")
-                                                   for (v, s), p in picked.items()},
-                             "metrics": dict(report)})
+    out_payload = {"status": "passed" if passed else "chưa đủ bằng chứng",
+                   "passed": passed, "winner_variant": winner,
+                   "assisted_passed": solver_passed, "multi_passed": multi_passed,
+                   "provenance": locked, "comparisons": comparisons,
+                   "gate_stats": selected_gates,
+                   "checkpoints": {f"{v}-{s}": str(p) for (v, s), p in picked.items()},
+                   "checkpoint_sha256": {f"{v}-{s}": file_hash(p / "adapter.safetensors")
+                                         for (v, s), p in picked.items()},
+                   "metrics": dict(report)}
+    if gate_traces:
+        out_payload["gate_traces"] = gate_traces
+    write_json(result_path, out_payload)
 
 
 def accuracy(rows):

@@ -43,6 +43,7 @@ def optimizer_for(model, cfg):
         raise ValueError("Unexpected trainable backbone parameters")
     gate_lr = float(cfg.get("gate_lr", cfg["learning_rate"]))
     gate_wd = float(cfg.get("gate_weight_decay", cfg["weight_decay"]))
+    # Scalar biases (.alpha, .beta) use gate_lr; high-dim .gate_proj (RMSNorm input norm ~sqrt(d)) stays at body lr.
     gate_params = [param for name, param in named.items() if name.endswith((".alpha", ".beta"))]
     body_params = [param for name, param in named.items() if not name.endswith((".alpha", ".beta"))]
     groups = []

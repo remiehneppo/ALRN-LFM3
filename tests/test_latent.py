@@ -22,13 +22,15 @@ from alrn.latent import phase1
 from alrn.latent.distill import aligned_examples, kl, teacher_targets
 from alrn.latent.runtime import Budget
 from alrn.latent.scoring import final_number, paired, reward, verify_completion
-from alrn.model import attach, detach, gate_stats, load_model, save_adapter, set_active_loops
+from alrn.model import (adapter_identity, attach, collect_gate_traces, detach, gate_stats,
+                        load_model, save_adapter, set_active_loops)
 from alrn.train import optimizer_for
 
 ROOT = Path(__file__).resolve().parents[1]
 CFG = config(ROOT / "latent-pilot.toml")
 CFG_V3 = config(ROOT / "latent-pilot-v3.toml")
 CFG_V4 = config(ROOT / "latent-pilot-v4.toml")
+CFG_V5 = config(ROOT / "latent-pilot-v5.toml")
 
 
 def tiny_lfm3_model(cuda=False):
@@ -354,6 +356,27 @@ class KVShareAndGateTests(unittest.TestCase):
                 torch.testing.assert_close(cat, full, atol=0.25, rtol=0.05)
             finally:
                 detach(model, v4_full_cfg)
+            v5_full_cfg = {**CFG_V5, "layers": [6, 8, 12, 16]}
+            attach(model, v5_full_cfg, "alrn_kvshare")
+            try:
+                with torch.no_grad():
+                    torch.manual_seed(0)
+                    for idx in v5_full_cfg["layers"]:
+                        ad = model.model.layers[idx].alrn_adapter
+                        ad.gate_proj.weight.normal_(0.0, 0.02)
+                        ad.up.weight.normal_(0.0, 0.01)
+                set_active_loops(model, v5_full_cfg, 4)
+                full = model(ids, use_cache=False).logits
+                prefix = model(ids[:, :5], use_cache=True)
+                parts = [prefix.logits]
+                for pos in range(5, ids.shape[1]):
+                    parts.append(model(ids[:, pos:pos + 1], past_key_values=prefix.past_key_values, use_cache=True).logits)
+                cat = torch.cat(parts, dim=1)
+                self.assertEqual(prefix.past_key_values.get_seq_length(6), ids.shape[1])
+                self.assertTrue(torch.equal(cat.argmax(-1), full.argmax(-1)))
+                torch.testing.assert_close(cat, full, atol=0.25, rtol=0.05)
+            finally:
+                detach(model, v5_full_cfg)
 
 
 class MultiStepAndTrackATests(unittest.TestCase):
@@ -598,3 +621,89 @@ class KnockoutTests(unittest.TestCase):
         self.assertFalse(layer.alrn_adapter.second_pass)
         self.assertTrue(layer.alrn_adapter.alpha.requires_grad)
         torch.testing.assert_close(layer(x), 3.5 * x)
+
+
+class StateGatedV5Tests(unittest.TestCase):
+    def test_state_gated_init_and_per_token_mobility(self):
+        self.assertEqual(adapter_identity(CFG_V4, "alrn_kvshare").get("gate_mode"), None)
+        self.assertEqual(adapter_identity(CFG_V5, "alrn_kvshare").get("gate_mode"), "state_gated")
+
+        model = tiny_lfm3_model()
+        tiny_v5 = {**CFG_V5, "rank": 4, "layers": [0, 2]}
+        attach(model, tiny_v5, "alrn_kvshare")
+        try:
+            ad = model.model.layers[0].alrn_adapter
+            self.assertEqual(ad.beta.ndim, 0)
+            self.assertIsNotNone(ad.gate_proj)
+            self.assertEqual(float(ad.gate_proj.weight.norm().item()), 0.0)
+            expected_beta = torch.sigmoid(torch.tensor(CFG_V5["beta_logit"])).item()
+            normed = ad._normed_state(torch.randn(1, 3, 32), 0)
+            betas = ad.gate_beta(0, normed)
+            self.assertEqual(betas.shape, (1, 3, 1))
+            torch.testing.assert_close(betas, torch.full((1, 3, 1), expected_beta), atol=1e-6, rtol=1e-6)
+
+            # Train gate_proj + beta on two distinct token states: stop -> 0, go -> 1.
+            optimizer = optimizer_for(model, tiny_v5)
+            gate_group = next(g for g in optimizer.param_groups if any(p is ad.beta for p in g["params"]))
+            proj_group = next(g for g in optimizer.param_groups if any(p is ad.gate_proj.weight for p in g["params"]))
+            self.assertAlmostEqual(gate_group["lr"], tiny_v5["gate_lr"])
+            self.assertAlmostEqual(proj_group["lr"], tiny_v5["learning_rate"])
+
+            torch.manual_seed(7)
+            base_vec = torch.randn(32)
+            x_pair = torch.stack([base_vec, -base_vec], dim=0).unsqueeze(0)
+            for _ in range(600):
+                optimizer.zero_grad()
+                b = ad.gate_beta(0, ad._normed_state(x_pair, 0)).squeeze(-1)
+                loss = b[0, 0] + (1.0 - b[0, 1])
+                loss.backward()
+                optimizer.step()
+            with torch.no_grad():
+                final_b = ad.gate_beta(0, ad._normed_state(x_pair, 0)).squeeze(-1)
+            self.assertLess(final_b[0, 0].item(), 0.1)
+            self.assertGreater(final_b[0, 1].item(), 0.5)
+            self.assertIn("gate_proj_norm", gate_stats(model, tiny_v5)["0"])
+        finally:
+            detach(model, tiny_v5)
+
+    def test_state_gated_anchor_beta_grad_with_checkpointing(self):
+        model = tiny_lfm3_model()
+        tiny_v5 = {**CFG_V5, "rank": 4, "layers": [0, 2]}
+        attach(model, tiny_v5, "alrn_kvshare")
+        try:
+            model.activation_checkpointing_enable({"use_reentrant": False})
+            model.train()
+            set_active_loops(model, tiny_v5, 4)
+            row = {"id": "anchor-0", "tokens": [7, 9, 4, 11, 32, 15, 25, 16]}
+            kl_loss, nll, beta_mean, beta_steps = phase1.anchor_kl_nll_and_beta(model, row, keep_grad=True)
+            self.assertIsNone(beta_steps)
+            self.assertIsNotNone(beta_mean)
+            self.assertTrue(torch.isfinite(kl_loss) and torch.isfinite(nll))
+            loss = 0.25 * kl_loss + 0.05 * beta_mean
+            loss.backward()
+            for idx in tiny_v5["layers"]:
+                ad = model.model.layers[idx].alrn_adapter
+                self.assertEqual(ad.last_step_betas, [])
+                self.assertFalse(ad.record_gates)
+                self.assertIsNotNone(ad.gate_proj.weight.grad)
+                self.assertTrue(torch.isfinite(ad.gate_proj.weight.grad).all())
+                self.assertGreater(ad.gate_proj.weight.grad.count_nonzero().item(), 0)
+            self.assertTrue(any(getattr(m, "gradient_checkpointing", False) for m in model.modules()))
+        finally:
+            detach(model, tiny_v5)
+
+    def test_overshoot_schedule_deterministic(self):
+        rows = list(islice(stream(CFG_V5, "train", 42), 20))
+        first = [phase1._train_loops(CFG_V5, 42, 7, r, "state") for r in rows]
+        second = [phase1._train_loops(CFG_V5, 42, 7, r, "state") for r in rows]
+        self.assertEqual(first, second)
+        self.assertIn(1, first)
+        self.assertTrue(any(t > 1 for t in first))
+        self.assertTrue(all(1 <= t <= CFG_V5["train_max_loops"] for t in first))
+
+        multi = [phase1._train_loops(CFG_V5, 42, 7, r, "multi") for r in rows]
+        for r, t in zip(rows, multi):
+            need = min(CFG_V5["max_extra_loops"], r["depth"] - 1)
+            self.assertGreaterEqual(t, need)
+            self.assertLessEqual(t, CFG_V5["train_max_loops"])
+        self.assertTrue(any(t > min(CFG_V5["max_extra_loops"], r["depth"] - 1) for r, t in zip(rows, multi)))

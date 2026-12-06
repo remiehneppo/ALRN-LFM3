@@ -57,7 +57,7 @@ def require_gpu():
 
 
 class Adapter(nn.Module):
-    """Bottleneck recurrence adapter with configurable scalar gate."""
+    """Bottleneck recurrence adapter with scalar or state-dependent gate."""
 
     def __init__(self, layer, cfg, variant):
         super().__init__()
@@ -70,13 +70,28 @@ class Adapter(nn.Module):
         self.gate_type = cfg.get("gate_type", "sigmoid")
         if self.gate_type not in ("sigmoid", "rezero_tanh"):
             raise ValueError(f"Unsupported gate_type: {self.gate_type}")
+        self.gate_mode = cfg.get("gate_mode", "scalar")
+        if self.gate_mode not in ("scalar", "state_gated"):
+            raise ValueError(f"Unsupported gate_mode: {self.gate_mode}")
         self.max_extra_loops = int(cfg.get("max_extra_loops", 1))
         if self.max_extra_loops < 1:
             raise ValueError(f"max_extra_loops must be >= 1, got {self.max_extra_loops}")
         self.active_loops = self.max_extra_loops
+        self.gate_proj = None
         if spec["gated"]:
             init_beta = 0.0 if self.gate_type == "rezero_tanh" else float(cfg["beta_logit"])
-            if self.max_extra_loops == 1:
+            if self.gate_mode == "state_gated":
+                # Single bias shared across steps forces gate_proj to read state content rather than step index.
+                self.beta = nn.Parameter(torch.tensor(init_beta, dtype=torch.float32))
+                self.gate_proj = nn.Linear(width, 1, bias=False)
+                nn.init.zeros_(self.gate_proj.weight)
+                if self.max_extra_loops == 1:
+                    self.alpha = nn.Parameter(torch.tensor(float(cfg["alpha_logit"]), dtype=torch.float32))
+                    self.step_embeddings = None
+                else:
+                    self.alpha = nn.Parameter(torch.full((self.max_extra_loops,), float(cfg["alpha_logit"]), dtype=torch.float32))
+                    self.step_embeddings = nn.Parameter(torch.zeros(self.max_extra_loops, width, dtype=torch.float32))
+            elif self.max_extra_loops == 1:
                 self.beta = nn.Parameter(torch.tensor(init_beta, dtype=torch.float32))
                 self.alpha = nn.Parameter(torch.tensor(float(cfg["alpha_logit"]), dtype=torch.float32))
                 self.step_embeddings = None
@@ -92,22 +107,38 @@ class Adapter(nn.Module):
         self.enabled = True
         self.second_pass = spec["second_pass"]
         self.zero_branch = False
+        self.record_gates = False
+        self.record_gates_grad = False
+        self.last_step_betas = []
         self.dropout = nn.Dropout(float(cfg.get("bottleneck_dropout", 0.0)))
 
-    def gate_beta(self, step_idx=0):
-        raw = self.beta if self.max_extra_loops == 1 else self.beta[min(step_idx, self.max_extra_loops - 1)]
+    def gate_beta(self, step_idx=0, normed_state=None):
+        if self.gate_mode == "state_gated":
+            raw = self.beta if normed_state is None else self.beta + self.gate_proj(normed_state)
+        else:
+            raw = self.beta if self.max_extra_loops == 1 else self.beta[min(step_idx, self.max_extra_loops - 1)]
         return raw.tanh() if self.gate_type == "rezero_tanh" else raw.sigmoid()
 
     def gate_alpha(self, step_idx=0):
         raw = self.alpha if self.max_extra_loops == 1 else self.alpha[min(step_idx, self.max_extra_loops - 1)]
         return raw.sigmoid()
 
-    def forward(self, hidden_states, step_idx=0):
-        # Inference keeps optimizer weights in FP32 while the residual stream stays BF16.
+    def _normed_state(self, hidden_states, step_idx=0):
         x = hidden_states.float()
         if self.step_embeddings is not None:
             x = x + self.step_embeddings[min(step_idx, self.max_extra_loops - 1)]
-        return self.up(self.dropout(nn.functional.silu(self.down(self.norm(x))))).to(hidden_states.dtype)
+        return self.norm(x)
+
+    def compute_step(self, hidden_states, step_idx=0):
+        h_norm = self._normed_state(hidden_states, step_idx)
+        delta = self.up(self.dropout(nn.functional.silu(self.down(h_norm)))).to(hidden_states.dtype)
+        beta = self.gate_beta(step_idx, h_norm if self.gate_mode == "state_gated" else None)
+        return delta, beta
+
+    def forward(self, hidden_states, step_idx=0):
+        # Inference keeps optimizer weights in FP32 while the residual stream stays BF16.
+        h_norm = self._normed_state(hidden_states, step_idx)
+        return self.up(self.dropout(nn.functional.silu(self.down(h_norm)))).to(hidden_states.dtype)
 
 
 def _repeat_kv(hidden_states, n_rep):
@@ -230,8 +261,11 @@ def wrap_layer(layer):
         loops = max(0, int(adapter.active_loops))
         for step_idx in range(loops):
             alpha = adapter.gate_alpha(step_idx)
-            beta = adapter.gate_beta(step_idx)
-            v = (1 - alpha) * anchor + alpha * state + adapter(state, step_idx)
+            delta, beta = adapter.compute_step(state, step_idx)
+            if adapter.record_gates:
+                val = beta.float().mean()
+                adapter.last_step_betas.append(val if adapter.record_gates_grad else float(val.detach().item()))
+            v = (1 - alpha) * anchor + alpha * state + delta
             if not adapter.second_pass:
                 candidate = v
             elif adapter.loop_kind == "kvshare":
@@ -242,7 +276,7 @@ def wrap_layer(layer):
                 candidate = mlp_branch(u2)
             else:
                 candidate = mlp_branch(v)
-            state = state + beta * (candidate - state)
+            state = state + beta.to(state.dtype) * (candidate - state)
         return state
 
     layer.forward = forward
@@ -301,6 +335,34 @@ def bypass_adapters(model):
             adapter.enabled = flag
 
 
+@contextmanager
+def collect_gate_traces(model, *, keep_grad=False):
+    """Record per-step mean gate values across gated adapters; temporarily suspend checkpointing if keep_grad."""
+    adapters = [
+        layer.alrn_adapter for layer in model.model.layers
+        if hasattr(layer, "alrn_adapter") and layer.alrn_adapter.gated
+    ]
+    suspended = []
+    if keep_grad:
+        for module in model.modules():
+            if getattr(module, "gradient_checkpointing", False):
+                module.gradient_checkpointing = False
+                suspended.append(module)
+    try:
+        for adapter in adapters:
+            adapter.record_gates = True
+            adapter.record_gates_grad = keep_grad
+            adapter.last_step_betas = []
+        yield adapters
+    finally:
+        for adapter in adapters:
+            adapter.record_gates = False
+            adapter.record_gates_grad = False
+            adapter.last_step_betas = []
+        for module in suspended:
+            module.gradient_checkpointing = True
+
+
 @torch.no_grad()
 def gate_stats(model, cfg):
     """Collect scalar gate values and adapter weight norms for logging."""
@@ -315,7 +377,16 @@ def gate_stats(model, cfg):
             "down_norm": float(adapter.down.weight.norm().item()),
         }
         if adapter.gated:
-            if adapter.max_extra_loops == 1:
+            if adapter.gate_mode == "state_gated":
+                entry["beta"] = float(adapter.gate_beta(0).item())
+                entry["gate_proj_norm"] = float(adapter.gate_proj.weight.norm().item())
+                if adapter.max_extra_loops == 1:
+                    entry["alpha"] = float(adapter.gate_alpha(0).item())
+                else:
+                    steps = adapter.max_extra_loops
+                    entry["alpha"] = [float(adapter.gate_alpha(t).item()) for t in range(steps)]
+                    entry["step_emb_norms"] = [float(adapter.step_embeddings[t].norm().item()) for t in range(steps)]
+            elif adapter.max_extra_loops == 1:
                 entry["beta"] = float(adapter.gate_beta(0).item())
                 entry["alpha"] = float(adapter.gate_alpha(0).item())
             else:
@@ -341,6 +412,8 @@ def adapter_identity(cfg, variant):
             "model": cfg["model"], "revision": cfg["revision"]}
     if "gate_type" in cfg:
         info["gate_type"] = cfg["gate_type"]
+    if cfg.get("gate_mode", "scalar") != "scalar":
+        info["gate_mode"] = cfg["gate_mode"]
     if int(cfg.get("max_extra_loops", 1)) > 1:
         info["max_extra_loops"] = int(cfg["max_extra_loops"])
     return info
