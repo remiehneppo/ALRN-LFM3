@@ -1,0 +1,6 @@
+transformers==5.23.0
+accelerate==1.16.0
+huggingface-hub==1.31.0
+safetensors==0.8.0
+pyarrow==23.0.1
+numpy==2.4.2

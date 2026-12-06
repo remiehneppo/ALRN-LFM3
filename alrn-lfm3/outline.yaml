@@ -1,0 +1,86 @@
+topic: Adaptive Layer-wise Recurrent Networks trên backbone LFM3-1.7B đóng băng
+scope:
+  start_year: 2024
+  through: '2026-12-02'
+  include_essential_foundations: true
+  proposal: ../docs/Alrn Lfm3 Research Proposal V0 2.md
+  review: ../docs/alrn-lfm3-literature-review.md
+execution:
+  batch_size: 2
+  items_per_agent: 3
+  output_dir: ./results
+items:
+  - id: local_recurrence
+    focus: So layer-wise, block-wise và gate-only trong các chế độ huấn luyện khác nhau.
+    hypotheses: [H2, H3, H5, H6]
+    sources:
+      - https://arxiv.org/html/2610.25004v2
+      - https://arxiv.org/html/2607.16051v3
+      - https://arxiv.org/abs/2502.13842
+      - https://arxiv.org/html/2605.23872
+      - https://arxiv.org/abs/2511.07384
+  - id: frozen_retrofit
+    focus: Tách tác dụng của bộ trọng số đóng băng, re-entry bridge và adapter.
+    hypotheses: [H2, H5]
+    sources:
+      - https://arxiv.org/abs/2608.11233
+      - https://arxiv.org/abs/2106.09685
+      - https://arxiv.org/html/2610.00673v2
+      - https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B
+  - id: representation_geometry
+    focus: So khoảng cách theo chiều sâu với sai lệch tái nhập và lợi ích can thiệp.
+    hypotheses: [H1, H3, H6]
+    sources:
+      - https://proceedings.mlr.press/v97/kornblith19a.html
+      - https://proceedings.neurips.cc/paper/2021/file/0c0bf917c7942b5a08df71f9da626f97-Paper.pdf
+      - https://thinkingmachines.ai/news/inkling-2-mini/
+  - id: stability
+    focus: Phân tích điều kiện hữu hạn bước, gate, gradient khởi tạo và vai trò điểm neo.
+    hypotheses: [H2, H5]
+    sources:
+      - https://arxiv.org/abs/2604.12946
+      - https://arxiv.org/abs/2003.04887
+      - https://arxiv.org/abs/2502.05171
+      - https://github.com/OpenSenseNova/SenseNova-Loop
+  - id: lfm3_operators
+    focus: Định nghĩa full-layer, mixer-only và MLP-only theo mã checkpoint.
+    hypotheses: [H3, H6]
+    sources:
+      - https://arxiv.org/abs/2612.00514
+      - https://docs.liquid.ai/lfm/models/lfm3-1.7b
+      - https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/config.json
+      - https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/modeling_lfm3.py
+  - id: causal_state
+    focus: Đối chiếu no-cache, cache theo pass, KV-sharing và state bị thiếu do token-level skip.
+    hypotheses: [H4, H5, H6, H7]
+    sources:
+      - https://arxiv.org/abs/2507.10524
+      - https://arxiv.org/html/2607.10110v2
+      - https://arxiv.org/html/2610.25004v2
+  - id: adaptive_routing
+    focus: So lịch theo prompt, nhãn lợi ích cận biên và đối chứng cùng ngân sách.
+    hypotheses: [H4, H7]
+    sources:
+      - https://arxiv.org/abs/1603.08983
+      - https://arxiv.org/abs/1807.03819
+      - https://arxiv.org/abs/2404.02258
+      - https://proceedings.mlr.press/v306/li26cq.html
+      - https://arxiv.org/html/2609.03379v3
+      - https://arxiv.org/abs/2511.08577
+      - https://arxiv.org/abs/2609.35748
+      - https://ouro-llm.github.io/
+  - id: evaluation
+    focus: Cô lập latent reasoning, đánh giá holdout và so retention bằng đúng đơn vị từng metric.
+    hypotheses: [H1, H2, H3, H4, H5, H6, H7]
+    sources:
+      - https://arxiv.org/abs/2502.17416
+      - https://arxiv.org/abs/2608.11233
+      - https://github.com/EleutherAI/lm-evaluation-harness
+      - https://huggingface.co/LiquidAI/LFM3-1.7B/blob/main/chat_template.jinja
+  - id: request_efficiency
+    focus: Đường Pareto request-level và chi phí thực của LoopCD, routing, cache và thinking tokens.
+    hypotheses: [H4, H5, H7]
+    sources:
+      - https://arxiv.org/abs/2610.42030
+      - https://aclanthology.org/2026.emnlp-main.1367/
+      - https://arxiv.org/abs/2501.19393

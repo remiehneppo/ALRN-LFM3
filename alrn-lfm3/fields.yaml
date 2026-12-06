@@ -1,0 +1,45 @@
+categories:
+  evidence:
+    - name: source_provenance
+      description: Loại nguồn, citation, revision và phần hỗ trợ claim trực tiếp.
+      detail_level: moderate
+    - name: mechanism_and_training
+      description: Đơn vị lặp, backbone, thành phần đóng băng hoặc trainable, mục tiêu và ngân sách huấn luyện.
+      detail_level: detailed
+    - name: results_and_controls
+      description: Kết quả do tác giả báo cáo, tập đo, baseline, cỡ mẫu, seed và ngân sách so sánh.
+      detail_level: detailed
+    - name: transfer_and_novelty
+      description: Phần nào đã có tiền lệ, H1–H7 nào được gợi ý và điều kiện để áp dụng kết quả cho LFM3.
+      detail_level: detailed
+  architecture:
+    - name: anatomy_and_reentry
+      description: Vị trí residual và norm, đầu vào pass, nguồn anchor, phạm vi từng mixer và định nghĩa so sánh hình học.
+      detail_level: detailed
+    - name: stability_and_gradient
+      description: Giả định Jacobian, gate, gradient theo từng optimizer step và chẩn đoán residual drift.
+      detail_level: detailed
+    - name: causal_state_and_readout
+      description: Semantics layer/pass/position, RoPE, padding, conv state, cache equivalence và chi phí readout.
+      detail_level: detailed
+  training:
+    - name: reproducibility
+      description: Revision mô hình, tokenizer, mã, benchmark và thông số backend, dtype, phần cứng.
+      detail_level: moderate
+    - name: router_supervision
+      description: Prefix cho feature, nhãn utility offline, schedule tương tác và calibration dưới cùng ngân sách.
+      detail_level: detailed
+    - name: trainable_and_training_cost
+      description: Số tham số theo nhánh, train tokens, FLOPs huấn luyện, VRAM và chi phí sinh nhãn.
+      detail_level: detailed
+  evaluation:
+    - name: split_and_identifiability
+      description: Split theo prompt, template và độ khó, lớp toán tử, vị trí tầng, tiêu chí chọn mô hình và độ tin cậy.
+      detail_level: detailed
+    - name: request_metrics
+      description: Accuracy, NLL, retention, thinking và total tokens, truncation, FLOPs, TTFT, latency và peak VRAM.
+      detail_level: detailed
+    - name: decision_gate
+      description: Đối chứng cần vượt, đường Pareto, ngưỡng hiệu ứng và biên non-inferiority theo metric.
+      detail_level: moderate
+uncertain: []

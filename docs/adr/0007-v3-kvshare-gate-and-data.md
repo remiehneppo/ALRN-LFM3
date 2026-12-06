@@ -1,0 +1,17 @@
+# 0007 Thiết kế v3: ALRN-KVShare, mở khóa gate, dữ liệu mod 11 và sửa lỗi pipeline
+
+**Trạng thái** Giao thức v3 dùng `latent-pilot-v3.toml` và `runs/latent-pilot-v3/`. Các artifact v1 (`runs/pilot/`, `runs/latent-pilot/`) và v2 (`runs/latent-pilot-v2/`) được giữ nguyên làm đối chứng lịch sử.
+
+## Nguyên nhân gốc từ thực nghiệm v2
+
+1. **Gate $\beta$ bị khóa cứng**: Khởi tạo `beta_logit = -3.5` ($\beta_0 \approx 0.0293$, $\sigma' \approx 0.0285$) dùng chung `learning_rate = 2e-4` và `weight_decay = 0.01` trong 256 step làm $\beta$ chỉ nhích lên `0.0296–0.0298` ở toàn bộ 9 checkpoint; nhánh `b3` cũng bị hệ số $\beta$ này bóp $34\times$.
+2. **Bất tương thích `ALRN-MLP` với bài toán multi-hop không CoT**: SwiGLU MLP thuần vị trí không thể attend ngược về prompt ở bước nhảy kế tiếp, khiến `answer`/`multi` sụp xuống ~1–8% dù 1-hop `pointer` đạt ~95%.
+3. **Nút thắt dữ liệu Pha 1**: `state (mod 97)` quá khó cho 1 forward pass không CoT (~1.5% ngang đoán bừa); `train` chỉ có 1 template với `{start}` ở cuối khiến model overfit vị trí khi sang `validation`/`ood` đảo `{start}` lên đầu; `multi_prompt` và `eos_token_id` chưa được giám sát trong loss Pha 1.
+4. **Lỗi kỹ thuật pipeline**: Verifier GSM8K loại nhầm đáp án đúng kèm đơn vị/tiền tệ/LaTeX `%`; `distill` kiểm chứng teacher có CoT nhưng cache logits ở prompt empty-`<think>`; `grpo` chọn checkpoint đối chứng `correctness` theo `min(correct_median_thinking)` và bỏ qua greedy OOD eval; `Budget` để stage ngoài `evaluation` ăn vào `evaluation_reserve`.
+
+## Quyết định cho v3
+
+1. **Công thức gate & optimizer**: Mặc định `gate_type = "sigmoid"` với `beta_logit = -2.2` ($\beta_0 \approx 0.10$), tách param group riêng cho `.alpha`/`.beta` với `gate_lr = 2e-2`, `gate_weight_decay = 0.0` (đồng thời hỗ trợ `gate_type = "rezero_tanh"` khởi tạo `0.0` qua config). Nhánh `b3` bỏ gate $\beta$ thành `z + adapter(z)`.
+2. **Kiến trúc `ALRN-KVShare` đối đầu `ALRN-MLP`**: Bổ sung biến thể lặp `Q-only Attention (dùng chung K/V của pass 1, giữ KV cache 1×) + MLP` với điểm neo $h$ đầu vào tầng, kèm đối chứng `identity_kvshare` từ lúc train. Kết quả `scan-layers` không cần train trên 24 tầng (`mlp`) và 11 tầng attention (`kvshare`) cho thấy `anchor_nll_delta <= +0.0256` ở mọi tầng tới $\beta=0.5$, các tầng `full_attention` `[6, 10, 14, 18]` có điểm `kvshare` âm hoặc xấp xỉ 0 (trừ `L6` dương ở $\beta=0.1$), trong khi các tầng `sliding_attention` giữa `[4, 8, 12, 16]` đều dương mạnh ở `kvshare` (`L8: +1.107`, `L12: +0.823`, `L16: +0.251` tại $\beta=0.5$). Chốt **`layers = [6, 8, 12, 16]`** (cả 4 tầng đều dương ở $\beta=0.1$ cho cả `kvshare` lẫn `mlp`, vừa giữ `full_attention` `L6` cho chuỗi GSM8K dài hơn cửa sổ 256 token) cho đối chứng `b3`, `identity_kvshare`, `alrn_mlp`, `alrn_kvshare`.
+3. **Dữ liệu & mục tiêu Pha 1**: Thay `mod 97` bằng Affine Arithmetic `mod 11` (`+`, `-`, `*`, toán hạng `1..10`, nhãn `"00".."10"` 1 token); dùng 4 template train cân bằng vị trí `{start}` và 2 template held-out cân bằng cho mỗi split đánh giá; tăng `train_samples = 8192` (512 steps); train trên `(loss(state) + loss(multi)) / 2` bao gồm `eos_token_id`; chọn checkpoint theo `(state_accuracy + multi_accuracy) / 2` và log quỹ đạo gate.
+4. **Sửa pipeline đánh giá & Pha 2**: Chuẩn hóa verifier GSM8K; yêu cầu teacher distill khớp trực tiếp empty-`<think>` trước khi cache logits; nhánh GRPO `correctness` chọn theo accuracy cao nhất, đánh giá OOD knockout bằng greedy cap `long_cap` + verifier; tách riêng `evaluation_reserve` khỏi chi tiêu của các stage khác.

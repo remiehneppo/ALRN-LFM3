@@ -1,0 +1,381 @@
+from contextlib import contextmanager
+from functools import wraps
+from importlib.metadata import version
+import platform
+import sys
+
+from safetensors.torch import load_file, save_file
+import torch
+from torch import nn
+from transformers import AutoModelForCausalLM
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from .common import file_hash, read_json, write_json
+
+VARIANT_SPECS = {
+    "b0": {"loop_kind": "none", "second_pass": False, "gated": False},
+    "b3": {"loop_kind": "none", "second_pass": False, "gated": False},
+    "alrn": {"loop_kind": "mlp", "second_pass": True, "gated": True},
+    "alrn_mlp": {"loop_kind": "mlp", "second_pass": True, "gated": True},
+    "identity": {"loop_kind": "mlp", "second_pass": False, "gated": True},
+    "identity_mlp": {"loop_kind": "mlp", "second_pass": False, "gated": True},
+    "alrn_kvshare": {"loop_kind": "kvshare", "second_pass": True, "gated": True},
+    "identity_kvshare": {"loop_kind": "kvshare", "second_pass": False, "gated": True},
+}
+LOOPED_VARIANTS = ("alrn", "alrn_mlp", "alrn_kvshare")
+
+
+def variant_spec(variant):
+    if variant not in VARIANT_SPECS:
+        raise ValueError(f"Unknown adapter variant: {variant}")
+    return VARIANT_SPECS[variant]
+
+
+def environment():
+    device = torch.cuda.current_device() if torch.cuda.is_available() else None
+    properties = torch.cuda.get_device_properties(device) if device is not None else None
+    return {
+        "python": platform.python_version(),
+        "packages": {name: version(name) for name in (
+            "torch", "transformers", "accelerate", "huggingface-hub", "safetensors", "numpy", "pyarrow",
+        )},
+        "cuda": torch.version.cuda,
+        "device": properties.name if properties else "cpu",
+        "gpu_uuid": str(properties.uuid) if properties else None,
+        "dtype": "bfloat16",
+        "adapter_parameter_dtype": "float32",
+        "attention": "sdpa",
+        "eval_cache": "standard dynamic cache",
+    }
+
+
+def require_gpu():
+    if sys.version_info[:2] != (3, 12) or torch.__version__ != "2.11.0+cu128" or version("transformers") != "5.23.0":
+        raise RuntimeError("Use pilot Python 3.12, PyTorch 2.11.0+cu128 and Transformers 5.23.0")
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False):
+        raise RuntimeError("The pilot requires a CUDA GPU with native BF16 support")
+
+
+class Adapter(nn.Module):
+    """Bottleneck recurrence adapter with configurable scalar gate."""
+
+    def __init__(self, layer, cfg, variant):
+        super().__init__()
+        spec = variant_spec(variant)
+        width = layer.ffn_norm.weight.numel()
+        self.norm = type(layer.ffn_norm)(width, eps=layer.ffn_norm.variance_epsilon)
+        self.down = nn.Linear(width, cfg["rank"], bias=False)
+        self.up = nn.Linear(cfg["rank"], width, bias=False)
+        nn.init.zeros_(self.up.weight)
+        self.gate_type = cfg.get("gate_type", "sigmoid")
+        if self.gate_type not in ("sigmoid", "rezero_tanh"):
+            raise ValueError(f"Unsupported gate_type: {self.gate_type}")
+        self.max_extra_loops = int(cfg.get("max_extra_loops", 1))
+        if self.max_extra_loops < 1:
+            raise ValueError(f"max_extra_loops must be >= 1, got {self.max_extra_loops}")
+        self.active_loops = self.max_extra_loops
+        if spec["gated"]:
+            init_beta = 0.0 if self.gate_type == "rezero_tanh" else float(cfg["beta_logit"])
+            if self.max_extra_loops == 1:
+                self.beta = nn.Parameter(torch.tensor(init_beta, dtype=torch.float32))
+                self.alpha = nn.Parameter(torch.tensor(float(cfg["alpha_logit"]), dtype=torch.float32))
+                self.step_embeddings = None
+            else:
+                self.beta = nn.Parameter(torch.full((self.max_extra_loops,), init_beta, dtype=torch.float32))
+                self.alpha = nn.Parameter(torch.full((self.max_extra_loops,), float(cfg["alpha_logit"]), dtype=torch.float32))
+                self.step_embeddings = nn.Parameter(torch.zeros(self.max_extra_loops, width, dtype=torch.float32))
+        else:
+            self.step_embeddings = None
+        self.variant = variant
+        self.loop_kind = spec["loop_kind"]
+        self.gated = spec["gated"]
+        self.enabled = True
+        self.second_pass = spec["second_pass"]
+        self.zero_branch = False
+        self.dropout = nn.Dropout(float(cfg.get("bottleneck_dropout", 0.0)))
+
+    def gate_beta(self, step_idx=0):
+        raw = self.beta if self.max_extra_loops == 1 else self.beta[min(step_idx, self.max_extra_loops - 1)]
+        return raw.tanh() if self.gate_type == "rezero_tanh" else raw.sigmoid()
+
+    def gate_alpha(self, step_idx=0):
+        raw = self.alpha if self.max_extra_loops == 1 else self.alpha[min(step_idx, self.max_extra_loops - 1)]
+        return raw.sigmoid()
+
+    def forward(self, hidden_states, step_idx=0):
+        # Inference keeps optimizer weights in FP32 while the residual stream stays BF16.
+        x = hidden_states.float()
+        if self.step_embeddings is not None:
+            x = x + self.step_embeddings[min(step_idx, self.max_extra_loops - 1)]
+        return self.up(self.dropout(nn.functional.silu(self.down(self.norm(x))))).to(hidden_states.dtype)
+
+
+def _repeat_kv(hidden_states, n_rep):
+    batch, num_kv_heads, slen, head_dim = hidden_states.shape
+    if n_rep == 1:
+        return hidden_states
+    hidden_states = hidden_states[:, :, None, :, :].expand(batch, num_kv_heads, n_rep, slen, head_dim)
+    return hidden_states.reshape(batch, num_kv_heads * n_rep, slen, head_dim)
+
+
+def _eager_attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
+    key_states = _repeat_kv(key, module.num_key_value_groups)
+    value_states = _repeat_kv(value, module.num_key_value_groups)
+    attn_weights = torch.matmul(query, key_states.transpose(2, 3)) * scaling
+    if attention_mask is not None:
+        attn_weights = attn_weights + attention_mask
+    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query.dtype)
+    attn_weights = nn.functional.dropout(attn_weights, p=dropout, training=module.training)
+    attn_output = torch.matmul(attn_weights, value_states).transpose(1, 2).contiguous()
+    return attn_output, attn_weights
+
+
+def _apply_q_rope(q, cos, sin):
+    cos_f = cos.unsqueeze(1).float()
+    sin_f = sin.unsqueeze(1).float()
+    half = q.shape[-1] // 2
+    qf = q.float()
+    rotated = torch.cat((-qf[..., half:], qf[..., :half]), dim=-1)
+    return ((qf * cos_f) + (rotated * sin_f)).to(q.dtype)
+
+
+def _run_attention_pass1(layer, hidden_states, position_embeddings, attention_mask, past_key_values, **kwargs):
+    attn = layer.self_attn
+    normed = layer.operator_norm(hidden_states)
+    input_shape = normed.shape[:-1]
+    hidden_shape = (*input_shape, -1, attn.head_dim)
+    q = attn.q_norm(attn.q_proj(normed).view(*hidden_shape)).transpose(1, 2)
+    k = attn.k_norm(attn.k_proj(normed).view(*hidden_shape)).transpose(1, 2)
+    v = attn.v_proj(normed).view(*hidden_shape).transpose(1, 2)
+    cos, sin = position_embeddings
+    q, k = _apply_q_rope(q, cos, sin), _apply_q_rope(k, cos, sin)
+    if past_key_values is not None:
+        k, v = past_key_values.update(k, v, attn.layer_idx)
+    interface = ALL_ATTENTION_FUNCTIONS.get_interface(attn.config._attn_implementation, _eager_attention)
+    out, _ = interface(attn, q, k, v, attention_mask, dropout=0.0, scaling=attn.scaling,
+                       sliding_window=attn.sliding_window, **kwargs)
+    gate = torch.sigmoid(attn.gate_proj(normed)).unsqueeze(-1)
+    out = attn.o_proj((out * gate).reshape(*input_shape, -1).contiguous())
+    if layer.use_sandwich_norm:
+        out = layer.post_operator_norm(out)
+    return out, k, v
+
+
+def _run_attention_pass2_kvshare(layer, v_in, key_states, value_states, position_embeddings, attention_mask, **kwargs):
+    attn = layer.self_attn
+    normed = layer.operator_norm(v_in)
+    input_shape = normed.shape[:-1]
+    hidden_shape = (*input_shape, -1, attn.head_dim)
+    q2 = attn.q_norm(attn.q_proj(normed).view(*hidden_shape)).transpose(1, 2)
+    cos, sin = position_embeddings
+    q2 = _apply_q_rope(q2, cos, sin)
+    interface = ALL_ATTENTION_FUNCTIONS.get_interface(attn.config._attn_implementation, _eager_attention)
+    out, _ = interface(attn, q2, key_states, value_states, attention_mask, dropout=0.0,
+                       scaling=attn.scaling, sliding_window=attn.sliding_window, **kwargs)
+    gate = torch.sigmoid(attn.gate_proj(normed)).unsqueeze(-1)
+    out = attn.o_proj((out * gate).reshape(*input_shape, -1).contiguous())
+    if layer.use_sandwich_norm:
+        out = layer.post_operator_norm(out)
+    return v_in + out
+
+
+def wrap_layer(layer):
+    original = layer.forward
+
+    @wraps(original)
+    def forward(hidden_states, position_embeddings=None, attention_mask=None, position_ids=None,
+                past_key_values=None, seq_idx=None, **kwargs):
+        adapter = layer.alrn_adapter
+        if not adapter.enabled:
+            return original(hidden_states, position_embeddings, attention_mask, position_ids,
+                            past_key_values, seq_idx, **kwargs)
+        residual = hidden_states
+        key_states = value_states = None
+        if adapter.loop_kind == "kvshare":
+            attn_out, key_states, value_states = _run_attention_pass1(
+                layer, hidden_states, position_embeddings, attention_mask, past_key_values,
+                position_ids=position_ids, **kwargs,
+            )
+            u = attn_out + residual
+        else:
+            normed = layer.operator_norm(hidden_states)
+            if layer.is_attention_layer:
+                op_out, _ = layer.self_attn(
+                    hidden_states=normed, position_embeddings=position_embeddings,
+                    attention_mask=attention_mask, position_ids=position_ids,
+                    past_key_values=past_key_values, **kwargs,
+                )
+            else:
+                op_out = layer.conv(
+                    hidden_states=normed, past_key_values=past_key_values,
+                    attention_mask=attention_mask, seq_idx=seq_idx,
+                )
+            if layer.use_sandwich_norm:
+                op_out = layer.post_operator_norm(op_out)
+            u = op_out + residual
+
+        def mlp_branch(x):
+            out = layer.feed_forward(layer.ffn_norm(x))
+            if layer.use_sandwich_norm:
+                out = layer.post_ffn_norm(out)
+            return x + out
+
+        z = mlp_branch(u)
+        if adapter.zero_branch:
+            return z
+        if not adapter.gated:
+            return z + adapter(z)
+        anchor = residual if adapter.loop_kind == "kvshare" else u
+        state = z
+        loops = max(0, int(adapter.active_loops))
+        for step_idx in range(loops):
+            alpha = adapter.gate_alpha(step_idx)
+            beta = adapter.gate_beta(step_idx)
+            v = (1 - alpha) * anchor + alpha * state + adapter(state, step_idx)
+            if not adapter.second_pass:
+                candidate = v
+            elif adapter.loop_kind == "kvshare":
+                u2 = _run_attention_pass2_kvshare(
+                    layer, v, key_states, value_states, position_embeddings, attention_mask,
+                    position_ids=position_ids, **kwargs,
+                )
+                candidate = mlp_branch(u2)
+            else:
+                candidate = mlp_branch(v)
+            state = state + beta * (candidate - state)
+        return state
+
+    layer.forward = forward
+
+
+def attach(model, cfg, variant):
+    spec = variant_spec(variant)
+    model.requires_grad_(False)
+    if variant != "b0":
+        for index in cfg["layers"]:
+            layer = model.model.layers[index]
+            if spec["loop_kind"] == "kvshare" and not layer.is_attention_layer:
+                raise ValueError(f"ALRN-KVShare requires an attention layer, got non-attention layer {index}")
+            layer.alrn_adapter = Adapter(layer, cfg, variant).to(layer.ffn_norm.weight.device)
+            wrap_layer(layer)
+    return model
+
+
+def detach(model, cfg=None):
+    """Restore original layer forwards and remove attached ALRN adapters."""
+    layers = [model.model.layers[i] for i in cfg["layers"]] if cfg else model.model.layers
+    for layer in layers:
+        if hasattr(layer, "alrn_adapter"):
+            if hasattr(layer.forward, "__wrapped__"):
+                layer.forward = layer.forward.__wrapped__
+            del layer.alrn_adapter
+
+
+def set_knockout(model, cfg, mode):
+    """Toggle second-pass / branch knockout mode on all attached adapters."""
+    for index in cfg["layers"]:
+        adapter = model.model.layers[index].alrn_adapter
+        adapter.second_pass = mode != "identity" and variant_spec(adapter.variant)["second_pass"]
+        adapter.zero_branch = mode == "zero"
+
+
+def set_active_loops(model, cfg, loops):
+    """Set the number of extra recurrence steps executed per forward pass."""
+    for index in cfg["layers"]:
+        layer = model.model.layers[index]
+        if hasattr(layer, "alrn_adapter"):
+            layer.alrn_adapter.active_loops = int(loops)
+
+
+@contextmanager
+def bypass_adapters(model):
+    """Temporarily bypass all attached adapters without mutating checkpoint weights."""
+    adapters = [layer.alrn_adapter for layer in model.model.layers if hasattr(layer, "alrn_adapter")]
+    previous = [adapter.enabled for adapter in adapters]
+    try:
+        for adapter in adapters:
+            adapter.enabled = False
+        yield
+    finally:
+        for adapter, flag in zip(adapters, previous):
+            adapter.enabled = flag
+
+
+@torch.no_grad()
+def gate_stats(model, cfg):
+    """Collect scalar gate values and adapter weight norms for logging."""
+    stats = {}
+    for index in cfg["layers"]:
+        layer = model.model.layers[index]
+        if not hasattr(layer, "alrn_adapter"):
+            continue
+        adapter = layer.alrn_adapter
+        entry = {
+            "up_norm": float(adapter.up.weight.norm().item()),
+            "down_norm": float(adapter.down.weight.norm().item()),
+        }
+        if adapter.gated:
+            if adapter.max_extra_loops == 1:
+                entry["beta"] = float(adapter.gate_beta(0).item())
+                entry["alpha"] = float(adapter.gate_alpha(0).item())
+            else:
+                steps = adapter.max_extra_loops
+                entry["beta"] = [float(adapter.gate_beta(t).item()) for t in range(steps)]
+                entry["alpha"] = [float(adapter.gate_alpha(t).item()) for t in range(steps)]
+                entry["step_emb_norms"] = [float(adapter.step_embeddings[t].norm().item()) for t in range(steps)]
+        stats[str(index)] = entry
+    return stats
+
+
+def load_model(cfg, variant, device="cuda"):
+    model = AutoModelForCausalLM.from_pretrained(
+        cfg["model"], revision=cfg["revision"], code_revision=cfg["revision"],
+        trust_remote_code=True, attn_implementation="sdpa", dtype=torch.bfloat16,
+        device_map={"": str(device)},
+    )
+    return attach(model, cfg, variant)
+
+
+def adapter_identity(cfg, variant):
+    info = {"variant": variant, "rank": cfg["rank"], "layers": cfg["layers"],
+            "model": cfg["model"], "revision": cfg["revision"]}
+    if "gate_type" in cfg:
+        info["gate_type"] = cfg["gate_type"]
+    if int(cfg.get("max_extra_loops", 1)) > 1:
+        info["max_extra_loops"] = int(cfg["max_extra_loops"])
+    return info
+
+
+def adapter_parameters(model):
+    return {name: param for name, param in model.named_parameters() if ".alrn_adapter." in name}
+
+
+def save_adapter(model, cfg, variant, path, metadata):
+    path.mkdir(parents=True, exist_ok=True)
+    weights = path / "adapter.safetensors"
+    temp = path / ".adapter.safetensors.tmp"
+    save_file({name: param.detach().cpu() for name, param in adapter_parameters(model).items()}, temp)
+    temp.replace(weights)
+    manifest = {**metadata, "adapter": adapter_identity(cfg, variant), "weights_sha256": file_hash(weights)}
+    write_json(path / "manifest.json", manifest)
+    return manifest
+
+
+@torch.no_grad()
+def load_adapter(model, cfg, variant, path):
+    manifest = read_json(path / "manifest.json")
+    if manifest["adapter"] != adapter_identity(cfg, variant):
+        raise ValueError(f"Incompatible adapter at {path}")
+    weights = path / "adapter.safetensors"
+    if file_hash(weights) != manifest["weights_sha256"]:
+        raise ValueError(f"Adapter checksum mismatch at {path}")
+    state = load_file(weights)
+    parameters = adapter_parameters(model)
+    if state.keys() != parameters.keys() or any(
+        state[name].shape != param.shape or state[name].dtype != param.dtype
+        for name, param in parameters.items()
+    ):
+        raise ValueError(f"Incompatible adapter tensors at {path}")
+    for name, param in parameters.items():
+        param.copy_(state[name])
+    return manifest
