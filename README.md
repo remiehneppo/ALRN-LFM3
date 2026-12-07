@@ -16,6 +16,17 @@ uv pip install --python .venv-grpo/bin/python --index https://download.pytorch.o
 
 Dùng GPU riêng khi đo latency. Smoke ghi phiên bản thư viện, thông tin GPU, thời gian cập nhật và peak VRAM. Trên cùng môi trường, dùng lại lệnh sau khi bị ngắt để tiếp tục từ checkpoint hoàn chỉnh.
 
+## Pilot v7a
+
+[Roadmap v7](docs/v7-roadmap-plan.md) định nghĩa các cổng trước khi mở huấn luyện nén CoT. Pilot hiện tại ép một vị trí latent vào giữa prompt đã render với thinking bật và thẻ `</think>`. Dùng cùng lịch prefill/decode trong train và eval.
+
+```sh
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v7a --smoke --output runs/v7a-smoke
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v7a --output runs/v7a-seed42
+```
+
+Mỗi lệnh cần thư mục output mới. Pilot chạy một lượt và ghi checkpoint adapter sau khi huấn luyện từng nhánh. `manifest.json` ghi cấu hình và dấu vân tay dữ liệu, `report.json` ghi accuracy theo độ sâu, `paired.json` ghi chênh lệch ghép cặp theo ID và CI bootstrap cho một seed. Thời gian đo trên đường chấm đáp án cưỡng bức chỉ dùng để chẩn đoán. Với nhánh `b3`, adapter chỉ hoạt động ở vị trí feedback trong pilot này.
+
 ## Pha 1
 
 ```sh
