@@ -56,10 +56,43 @@ def require_gpu():
         raise RuntimeError("The pilot requires a CUDA GPU with native BF16 support")
 
 
+class LoopRouter(nn.Module):
+    """Stop-grad loop budget predictor attached to the first looped layer."""
+
+    def __init__(self, width, eps, norm_cls, dropout=0.1):
+        super().__init__()
+        self.norm = norm_cls(width, eps=eps)
+        self.dropout = nn.Dropout(dropout)
+        self.run_head = nn.Linear(width, 1)
+        self.multi_head = nn.Linear(width, 1)
+        self.extra_head = nn.Linear(width, 1)
+        for head in (self.run_head, self.multi_head, self.extra_head):
+            nn.init.zeros_(head.weight)
+            nn.init.zeros_(head.bias)
+
+    def forward(self, hidden_states):
+        # Detach so router supervision never alters backbone or adapter hop features.
+        h = self.dropout(self.norm(hidden_states.detach().float()))
+        return (
+            self.run_head(h).squeeze(-1),
+            self.multi_head(h).squeeze(-1),
+            self.extra_head(h).squeeze(-1),
+        )
+
+    @torch.no_grad()
+    def predict_loops(self, hidden_states, max_loops):
+        h = self.norm(hidden_states.detach().float())
+        g_run = (self.run_head(h).squeeze(-1) >= 0.0).float()
+        g_multi = (self.multi_head(h).squeeze(-1) >= 0.0).float()
+        extra = self.extra_head(h).squeeze(-1).clamp_min(0.0)
+        cont = g_run * (1.0 + g_multi * extra)
+        return cont.round().clamp(0, int(max_loops)).to(torch.long)
+
+
 class Adapter(nn.Module):
     """Bottleneck recurrence adapter with scalar or state-dependent gate."""
 
-    def __init__(self, layer, cfg, variant):
+    def __init__(self, layer, cfg, variant, *, attach_router=False):
         super().__init__()
         spec = variant_spec(variant)
         width = layer.ffn_norm.weight.numel()
@@ -73,11 +106,16 @@ class Adapter(nn.Module):
         self.gate_mode = cfg.get("gate_mode", "scalar")
         if self.gate_mode not in ("scalar", "state_gated"):
             raise ValueError(f"Unsupported gate_mode: {self.gate_mode}")
+        self.router_mode = cfg.get("router_mode", "none")
+        if self.router_mode not in ("none", "layer6_hard"):
+            raise ValueError(f"Unsupported router_mode: {self.router_mode}")
         self.max_extra_loops = int(cfg.get("max_extra_loops", 1))
         if self.max_extra_loops < 1:
             raise ValueError(f"max_extra_loops must be >= 1, got {self.max_extra_loops}")
         self.active_loops = self.max_extra_loops
+        self.router_max_loops = int(cfg.get("router_max_loops", max(self.max_extra_loops, 6)))
         self.gate_proj = None
+        self.router = None
         if spec["gated"]:
             init_beta = 0.0 if self.gate_type == "rezero_tanh" else float(cfg["beta_logit"])
             if self.gate_mode == "state_gated":
@@ -101,12 +139,19 @@ class Adapter(nn.Module):
                 self.step_embeddings = nn.Parameter(torch.zeros(self.max_extra_loops, width, dtype=torch.float32))
         else:
             self.step_embeddings = None
+        if attach_router and spec["gated"] and self.router_mode == "layer6_hard":
+            self.router = LoopRouter(
+                width, layer.ffn_norm.variance_epsilon, type(layer.ffn_norm),
+                dropout=float(cfg.get("router_dropout", 0.1)),
+            )
         self.variant = variant
         self.loop_kind = spec["loop_kind"]
         self.gated = spec["gated"]
         self.enabled = True
         self.second_pass = spec["second_pass"]
         self.zero_branch = False
+        self.use_router = False
+        self.route_box = None
         self.record_gates = False
         self.record_gates_grad = False
         self.last_step_betas = []
@@ -256,9 +301,25 @@ def wrap_layer(layer):
             return z
         if not adapter.gated:
             return z + adapter(z)
+        if adapter.router is not None and adapter.route_box is not None:
+            if adapter.route_box.get("capture_z6"):
+                adapter.route_box["z6"] = z.detach()
+            if adapter.use_router:
+                routed = adapter.router.predict_loops(z, adapter.router_max_loops)
+                adapter.route_box["loops"] = routed
+                if adapter.route_box.get("record_loops"):
+                    adapter.route_box["recorded"].append(routed.detach().cpu())
         anchor = residual if adapter.loop_kind == "kvshare" else u
         state = z
-        loops = max(0, int(adapter.active_loops))
+        routed_k = adapter.route_box.get("loops") if (adapter.use_router and adapter.route_box is not None) else None
+        if routed_k is not None:
+            loops = int(routed_k.max().item())
+            if loops == 0:
+                return z
+            min_k = int(routed_k.min().item())
+        else:
+            loops = max(0, int(adapter.active_loops))
+            min_k = loops
         for step_idx in range(loops):
             alpha = adapter.gate_alpha(step_idx)
             delta, beta = adapter.compute_step(state, step_idx)
@@ -276,7 +337,8 @@ def wrap_layer(layer):
                 candidate = mlp_branch(u2)
             else:
                 candidate = mlp_branch(v)
-            state = state + beta.to(state.dtype) * (candidate - state)
+            next_state = state + beta.to(state.dtype) * (candidate - state)
+            state = next_state if min_k > step_idx else torch.where((step_idx < routed_k).unsqueeze(-1), next_state, state)
         return state
 
     layer.forward = forward
@@ -286,11 +348,14 @@ def attach(model, cfg, variant):
     spec = variant_spec(variant)
     model.requires_grad_(False)
     if variant != "b0":
-        for index in cfg["layers"]:
+        route_box = {"loops": None, "capture_z6": False, "z6": None, "record_loops": False, "recorded": []}
+        model._alrn_route_box = route_box
+        for pos, index in enumerate(cfg["layers"]):
             layer = model.model.layers[index]
             if spec["loop_kind"] == "kvshare" and not layer.is_attention_layer:
                 raise ValueError(f"ALRN-KVShare requires an attention layer, got non-attention layer {index}")
-            layer.alrn_adapter = Adapter(layer, cfg, variant).to(layer.ffn_norm.weight.device)
+            layer.alrn_adapter = Adapter(layer, cfg, variant, attach_router=(pos == 0)).to(layer.ffn_norm.weight.device)
+            layer.alrn_adapter.route_box = route_box
             wrap_layer(layer)
     return model
 
@@ -303,6 +368,8 @@ def detach(model, cfg=None):
             if hasattr(layer.forward, "__wrapped__"):
                 layer.forward = layer.forward.__wrapped__
             del layer.alrn_adapter
+    if hasattr(model, "_alrn_route_box"):
+        del model._alrn_route_box
 
 
 def set_knockout(model, cfg, mode):
@@ -319,6 +386,62 @@ def set_active_loops(model, cfg, loops):
         layer = model.model.layers[index]
         if hasattr(layer, "alrn_adapter"):
             layer.alrn_adapter.active_loops = int(loops)
+
+
+def set_use_router(model, cfg, enabled, *, max_loops=None):
+    """Toggle autonomous hard-halting routing across all hooked layers."""
+    if hasattr(model, "_alrn_route_box"):
+        model._alrn_route_box["loops"] = None
+    for index in cfg["layers"]:
+        layer = model.model.layers[index]
+        if hasattr(layer, "alrn_adapter"):
+            adapter = layer.alrn_adapter
+            adapter.use_router = bool(enabled)
+            if max_loops is not None:
+                adapter.router_max_loops = int(max_loops)
+
+
+def get_router(model, cfg):
+    """Return the LoopRouter module on the first hooked layer, or None."""
+    for index in cfg["layers"]:
+        layer = model.model.layers[index]
+        if hasattr(layer, "alrn_adapter") and layer.alrn_adapter.router is not None:
+            return layer.alrn_adapter.router
+    return None
+
+
+@contextmanager
+def capture_router_features(model):
+    """Capture detached first-hooked-layer z6 activations for router supervision."""
+    box = getattr(model, "_alrn_route_box", None)
+    if box is None:
+        yield {}
+        return
+    prev = box.get("capture_z6", False)
+    box["capture_z6"] = True
+    box["z6"] = None
+    try:
+        yield box
+    finally:
+        box["capture_z6"] = prev
+        box["z6"] = None
+
+
+@contextmanager
+def record_router_decisions(model):
+    """Record predicted per-token integer loop counts across forward passes."""
+    box = getattr(model, "_alrn_route_box", None)
+    if box is None:
+        yield []
+        return
+    prev = box.get("record_loops", False)
+    box["record_loops"] = True
+    box["recorded"] = []
+    try:
+        yield box["recorded"]
+    finally:
+        box["record_loops"] = prev
+        box["recorded"] = []
 
 
 @contextmanager
@@ -394,6 +517,12 @@ def gate_stats(model, cfg):
                 entry["beta"] = [float(adapter.gate_beta(t).item()) for t in range(steps)]
                 entry["alpha"] = [float(adapter.gate_alpha(t).item()) for t in range(steps)]
                 entry["step_emb_norms"] = [float(adapter.step_embeddings[t].norm().item()) for t in range(steps)]
+        if adapter.router is not None:
+            entry["router_norms"] = {
+                "run": float(adapter.router.run_head.weight.norm().item()),
+                "multi": float(adapter.router.multi_head.weight.norm().item()),
+                "extra": float(adapter.router.extra_head.weight.norm().item()),
+            }
         stats[str(index)] = entry
     return stats
 
@@ -414,6 +543,8 @@ def adapter_identity(cfg, variant):
         info["gate_type"] = cfg["gate_type"]
     if cfg.get("gate_mode", "scalar") != "scalar":
         info["gate_mode"] = cfg["gate_mode"]
+    if cfg.get("router_mode", "none") != "none":
+        info["router_mode"] = cfg["router_mode"]
     if int(cfg.get("max_extra_loops", 1)) > 1:
         info["max_extra_loops"] = int(cfg["max_extra_loops"])
     return info

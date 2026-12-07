@@ -43,14 +43,19 @@ def optimizer_for(model, cfg):
         raise ValueError("Unexpected trainable backbone parameters")
     gate_lr = float(cfg.get("gate_lr", cfg["learning_rate"]))
     gate_wd = float(cfg.get("gate_weight_decay", cfg["weight_decay"]))
-    # Scalar biases (.alpha, .beta) use gate_lr; high-dim .gate_proj (RMSNorm input norm ~sqrt(d)) stays at body lr.
-    gate_params = [param for name, param in named.items() if name.endswith((".alpha", ".beta"))]
-    body_params = [param for name, param in named.items() if not name.endswith((".alpha", ".beta"))]
+    router_lr = float(cfg.get("router_lr", 1e-3))
+    router_wd = float(cfg.get("router_weight_decay", 0.05))
+    # Scalar biases (.alpha, .beta) use gate_lr; .router.* has its own LR/WD; .gate_proj stays at body lr.
+    router_params = [param for name, param in named.items() if ".router." in name]
+    gate_params = [param for name, param in named.items() if ".router." not in name and name.endswith((".alpha", ".beta"))]
+    body_params = [param for name, param in named.items() if ".router." not in name and not name.endswith((".alpha", ".beta"))]
     groups = []
     if body_params:
         groups.append({"params": body_params, "lr": cfg["learning_rate"], "weight_decay": cfg["weight_decay"]})
     if gate_params:
         groups.append({"params": gate_params, "lr": gate_lr, "weight_decay": gate_wd})
+    if router_params:
+        groups.append({"params": router_params, "lr": router_lr, "weight_decay": router_wd})
     return torch.optim.AdamW(groups)
 
 

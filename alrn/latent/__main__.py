@@ -36,6 +36,8 @@ def main():
     loop_scaling.add_argument("--loops", nargs="*", type=int, default=[0, 1, 2, 3, 4, 5, 6])
     loop_scaling.add_argument("--variants", nargs="*", default=["alrn_kvshare", "identity_kvshare"])
     loop_scaling.add_argument("--splits", nargs="*", default=["ood", "test"])
+    router_eval = commands.add_parser("eval-router")
+    router_eval.add_argument("--train-rows", type=int, default=2400)
     commands.add_parser("report")
     args = parser.parse_args()
     cfg = config(args.config)
@@ -88,6 +90,10 @@ def main():
                     variants=args.variants,
                     splits=args.splits,
                 )
+        elif args.command == "eval-router":
+            from .router_eval import evaluate_calibrated_router
+            with Budget(cfg, "evaluation") as budget:
+                evaluate_calibrated_router(cfg, budget, train_rows_limit=args.train_rows)
         else:
             from .grpo import run
             run(cfg, smoke=args.smoke, probe=args.probe, evaluate=args.evaluate,

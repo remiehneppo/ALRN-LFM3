@@ -7,9 +7,9 @@ import torch
 
 from ..common import read_json, read_rows, write_json
 from ..data import tokenizer_for
-from ..model import environment, load_adapter, load_model, require_gpu, set_active_loops, set_knockout
+from ..model import environment, get_router, load_adapter, load_model, record_router_decisions, require_gpu, set_active_loops, set_knockout, set_use_router
 from .data import split_rows
-from .phase1 import free_metrics, journal, load_verified_selection, variants_for
+from .phase1 import _summarize_routed, free_metrics, journal, load_verified_selection, variants_for
 from .runtime import provenance
 from .scoring import paired, rollout
 
@@ -96,7 +96,12 @@ def _mode_variant_and_ko(mode):
 
 
 def _load_b0_from(b0_root, seed, split_name, rows, cap):
-    src_dir = Path(b0_root) / "b0" / str(seed) / split_name
+    b0_dir = Path(b0_root) / "b0"
+    src_dir = b0_dir / str(seed) / split_name
+    if not src_dir.is_dir() and b0_dir.is_dir():
+        candidates = sorted(p for p in b0_dir.iterdir() if p.is_dir() and (p / split_name).is_dir())
+        if len(candidates) == 1:
+            src_dir = candidates[0] / split_name
     manifest = read_json(src_dir / "manifest.json")
     prov = manifest["provenance"]
     if prov.get("cap") != cap:
@@ -140,10 +145,12 @@ def evaluate_cot(
         "ood": (_stratified_ood(split_rows(cfg, "ood"), ood_per_stratum), "multi_prompt"),
     }
 
+    auto_routed = active_loops is None and cfg.get("router_mode", "none") == "layer6_hard"
     root = cfg["work_dir"] / ("cot-eval" if active_loops is None else f"cot-eval-t{loops}")
     by_mode_split = defaultdict(dict)
     checkpoints_meta = {}
     metrics = {}
+    routing_stats = {}
 
     for mode in active_modes:
         variant, ko_mode = _mode_variant_and_ko(mode)
@@ -162,11 +169,14 @@ def evaluate_cot(
                 return
             model = load_model(cfg, variant).eval()
             ckpt_sha = None
+            has_router = variant != "b0" and get_router(model, cfg) is not None
             if variant != "b0":
                 sel = load_verified_selection(cfg, variant, seed, allow_source_drift=True)
                 load_adapter(model, cfg, variant, sel["checkpoint"])
                 set_knockout(model, cfg, ko_mode)
                 set_active_loops(model, cfg, loops)
+                if has_router:
+                    set_use_router(model, cfg, auto_routed)
                 ckpt_sha = sel["weights_sha256"]
                 checkpoints_meta[f"{mode}-{seed}"] = {
                     "checkpoint": str(sel["checkpoint"]),
@@ -186,22 +196,43 @@ def evaluate_cot(
             }
             if active_loops is not None:
                 sig_base["active_loops"] = loops
+            elif has_router and auto_routed:
+                sig_base["auto_routed"] = True
             for split_name, (rows, prompt_key) in datasets.items():
                 out_dir = root / mode / str(seed) / split_name
-                scored = journal(
-                    out_dir,
-                    {**sig_base, "split": split_name, "count": len(rows)},
-                    ([r] for r in rows),
-                    lambda batch, pk=prompt_key, sn=split_name: [
-                        _cot_row(
-                            r,
-                            rollout(model, tokenizer, dict(r, prompt=r[pk]), cap, deadline=budget.deadline)[0],
-                            sn,
+                if has_router and auto_routed:
+                    with record_router_decisions(model) as recorded:
+                        scored = journal(
+                            out_dir,
+                            {**sig_base, "split": split_name, "count": len(rows)},
+                            ([r] for r in rows),
+                            lambda batch, pk=prompt_key, sn=split_name: [
+                                _cot_row(
+                                    r,
+                                    rollout(model, tokenizer, dict(r, prompt=r[pk]), cap, deadline=budget.deadline)[0],
+                                    sn,
+                                )
+                                for r in batch
+                            ],
+                            budget,
                         )
-                        for r in batch
-                    ],
-                    budget,
-                )
+                        if recorded:
+                            routing_stats[f"{mode}-{seed}-{split_name}"] = _summarize_routed(recorded, last_token_only=False)
+                else:
+                    scored = journal(
+                        out_dir,
+                        {**sig_base, "split": split_name, "count": len(rows)},
+                        ([r] for r in rows),
+                        lambda batch, pk=prompt_key, sn=split_name: [
+                            _cot_row(
+                                r,
+                                rollout(model, tokenizer, dict(r, prompt=r[pk]), cap, deadline=budget.deadline)[0],
+                                sn,
+                            )
+                            for r in batch
+                        ],
+                        budget,
+                    )
                 if scored is None:
                     return
                 metrics[f"{mode}-{seed}"][split_name] = free_metrics(scored)
@@ -243,9 +274,10 @@ def evaluate_cot(
         comparisons[split_name] = split_cmp
 
     report_path = root / report_name
-    write_json(report_path, {
+    out_report = {
         "provenance": locked,
         "active_loops": loops,
+        "auto_routed": auto_routed,
         "b0_from": str(b0_from) if b0_from else None,
         "seeds": eval_seeds,
         "modes": active_modes,
@@ -253,5 +285,8 @@ def evaluate_cot(
         "checkpoints": checkpoints_meta,
         "metrics": metrics,
         "comparisons": comparisons,
-    })
+    }
+    if routing_stats:
+        out_report["routing_stats"] = routing_stats
+    write_json(report_path, out_report)
     print(report_path, flush=True)

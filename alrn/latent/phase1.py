@@ -14,9 +14,10 @@ from transformers import get_linear_schedule_with_warmup
 
 from ..common import canonical, digest, file_hash, read_json, read_rows, write_json, write_rows
 from ..data import render, tokenizer_for, training_example
-from ..model import (LOOPED_VARIANTS, adapter_parameters, bypass_adapters, collect_gate_traces,
-                     environment, gate_stats, load_adapter, load_model, require_gpu, save_adapter,
-                     set_active_loops, set_knockout)
+from ..model import (LOOPED_VARIANTS, adapter_parameters, bypass_adapters, capture_router_features,
+                     collect_gate_traces, environment, gate_stats, get_router, load_adapter, load_model,
+                     record_router_decisions, require_gpu, save_adapter, set_active_loops, set_knockout,
+                     set_use_router)
 from ..train import optimizer_for
 from .data import forbidden_prompts, split_rows, split_size, stream, summary
 from .runtime import checkpoint_step, provenance, verify_checkpoint_sha
@@ -64,6 +65,45 @@ def loss_for(model, tokenizer, row, task):
         return torch.nn.functional.cross_entropy(logits, labels)
     except (KeyError, ValueError) as error:
         raise ValueError(f"Invalid solver example {row.get('id')}") from error
+
+
+def _cot_anchor_row(tokenizer, row, max_len=256):
+    prompt_str = render(tokenizer, row["prompt"] + "\nAfter thinking, give only the final answer.")
+    reasoning = row["solution"].split("####", 1)[0].strip()
+    full_str = f"{prompt_str}{reasoning}</think>\n{row['answer']}{tokenizer.eos_token}"
+    prompt_ids = tokenizer.encode(prompt_str, add_special_tokens=False)
+    ids = tokenizer.encode(full_str, add_special_tokens=False)[:max_len]
+    if len(ids) < 2:
+        raise ValueError(f"Truncated CoT anchor row too short: {row['id']}")
+    cot_start = min(max(0, len(prompt_ids) - 1), len(ids) - 2)
+    return {"id": f"cot-{row['id']}", "family": "cot_anchor", "tokens": ids, "cot_start": cot_start}
+
+
+def _router_loss(router, z6, *, pos_indices=None, target_run, target_multi=None, target_extra=None):
+    feats = z6[:, pos_indices, :] if pos_indices is not None else z6
+    logit_run, logit_multi, raw_extra = router(feats)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(logit_run, torch.full_like(logit_run, float(target_run)))
+    if target_multi is not None:
+        loss = loss + torch.nn.functional.binary_cross_entropy_with_logits(
+            logit_multi, torch.full_like(logit_multi, float(target_multi)),
+        )
+    if target_extra is not None:
+        loss = loss + torch.nn.functional.smooth_l1_loss(raw_extra, torch.full_like(raw_extra, float(target_extra)))
+    return loss
+
+
+def _summarize_routed(recorded, *, last_token_only):
+    if not recorded:
+        return None
+    vals = [t[:, -1].reshape(-1) if last_token_only else t.reshape(-1) for t in recorded]
+    flat = torch.cat(vals, dim=0).tolist()
+    if not flat:
+        return None
+    counts = {}
+    for k in flat:
+        key = str(int(k))
+        counts[key] = counts.get(key, 0) + 1
+    return {"mean_T": sum(flat) / len(flat), "dist": dict(sorted(counts.items(), key=lambda kv: int(kv[0])))}
 
 
 def _train_loops(cfg, seed, step, row, task):
@@ -205,24 +245,63 @@ def _trace_constrained_betas(model, tokenizer, rows, target, loops):
         return _summarize_step_traces(adapters, loops=loops)
 
 
-def _validate_solver(model, tokenizer, rows, cfg, *, anchor_val=None, base_anchor_nll=None):
+def _trace_routed_eval(model, tokenizer, rows, target):
+    with record_router_decisions(model.eval()) as recorded:
+        constrained(model.eval(), tokenizer, rows, targets=(target,))
+        return _summarize_routed(recorded, last_token_only=True)
+
+
+def _trace_routed_anchors(model, anchors):
+    if not anchors:
+        return None
+    with record_router_decisions(model.eval()) as recorded:
+        evaluate_anchor_retention(model.eval(), anchors)
+        return _summarize_routed(recorded, last_token_only=False)
+
+
+def _validate_solver(
+    model,
+    tokenizer,
+    rows,
+    cfg,
+    *,
+    anchor_val=None,
+    base_anchor_nll=None,
+    cot_anchor_val=None,
+    base_cot_nll=None,
+):
     max_loops = int(cfg.get("max_extra_loops", 1))
     overshoot = cfg.get("train_loop_schedule", "matched") == "overshoot"
     train_max = int(cfg.get("train_max_loops", max_loops))
-    if overshoot:
+    has_router = get_router(model, cfg) is not None
+    state_beta_steps = []
+    multi_beta_steps = []
+    val_state_routing = None
+    val_multi_routing = None
+    anchor_routing = None
+    cot_routing = None
+    if has_router:
+        set_use_router(model, cfg, True)
+        with record_router_decisions(model.eval()) as state_rec:
+            state_hits = constrained(model.eval(), tokenizer, rows, targets=("state_prompt",))
+            val_state_routing = _summarize_routed(state_rec, last_token_only=True)
+        with record_router_decisions(model.eval()) as multi_rec:
+            multi_hits = constrained(model.eval(), tokenizer, rows, targets=("multi_prompt",))
+            val_multi_routing = _summarize_routed(multi_rec, last_token_only=True)
+    elif overshoot:
         set_active_loops(model, cfg, train_max)
         state_loops = multi_loops = train_max
+        state_hits = constrained(model.eval(), tokenizer, rows, targets=("state_prompt",))
+        state_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "state_prompt", state_loops)
+        multi_hits = constrained(model.eval(), tokenizer, rows, targets=("multi_prompt",))
+        multi_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "multi_prompt", multi_loops)
     else:
-        state_loops = 1
-        multi_loops = max_loops
         if max_loops > 1:
             set_active_loops(model, cfg, 1)
-    state_hits = constrained(model.eval(), tokenizer, rows, targets=("state_prompt",))
-    state_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "state_prompt", state_loops) if overshoot else []
-    if not overshoot and max_loops > 1:
-        set_active_loops(model, cfg, max_loops)
-    multi_hits = constrained(model.eval(), tokenizer, rows, targets=("multi_prompt",))
-    multi_beta_steps = _trace_constrained_betas(model, tokenizer, rows[:16], "multi_prompt", multi_loops) if overshoot else []
+        state_hits = constrained(model.eval(), tokenizer, rows, targets=("state_prompt",))
+        if max_loops > 1:
+            set_active_loops(model, cfg, max_loops)
+        multi_hits = constrained(model.eval(), tokenizer, rows, targets=("multi_prompt",))
     state_acc = sum(state_hits) / len(state_hits)
     multi_acc = sum(multi_hits) / len(multi_hits)
     out = {
@@ -235,13 +314,38 @@ def _validate_solver(model, tokenizer, rows, cfg, *, anchor_val=None, base_ancho
         out["val_state_beta_by_step"] = state_beta_steps
     if multi_beta_steps:
         out["val_multi_beta_by_step"] = multi_beta_steps
+    if val_state_routing:
+        out["val_state_routing"] = val_state_routing
+    if val_multi_routing:
+        out["val_multi_routing"] = val_multi_routing
     if anchor_val:
-        ret = evaluate_anchor_retention(model.eval(), anchor_val)
+        if has_router:
+            with record_router_decisions(model.eval()) as anc_rec:
+                ret = evaluate_anchor_retention(model.eval(), anchor_val)
+                anchor_routing = _summarize_routed(anc_rec, last_token_only=False)
+        else:
+            ret = evaluate_anchor_retention(model.eval(), anchor_val)
         ratio = ret["anchor_nll"] / base_anchor_nll if base_anchor_nll else 1.0
         max_ratio = float(cfg.get("anchor_nll_max_ratio", 1.05))
         out.update(ret)
         out["anchor_nll_ratio"] = ratio
         out["retention_ok"] = ratio <= max_ratio
+        if anchor_routing:
+            out["anchor_routing"] = anchor_routing
+    if cot_anchor_val:
+        if has_router:
+            with record_router_decisions(model.eval()) as cot_rec:
+                cot_ret = evaluate_anchor_retention(model.eval(), cot_anchor_val)
+                cot_routing = _summarize_routed(cot_rec, last_token_only=False)
+        else:
+            cot_ret = evaluate_anchor_retention(model.eval(), cot_anchor_val)
+        out["cot_anchor_kl"] = cot_ret["anchor_kl"]
+        out["cot_anchor_nll"] = cot_ret["anchor_nll"]
+        out["cot_anchor_nll_ratio"] = cot_ret["anchor_nll"] / base_cot_nll if base_cot_nll else 1.0
+        if cot_routing:
+            out["cot_anchor_routing"] = cot_routing
+    if has_router:
+        set_use_router(model, cfg, False)
     return out
 
 
@@ -307,8 +411,10 @@ def update(
     objective,
     *,
     anchor_row=None,
+    anchor_rows=None,
     anchor_weight=0.0,
     anchor_beta_weight=0.0,
+    router_loss_weight=1.0,
 ):
     model.train()
     total = 0.0
@@ -319,20 +425,36 @@ def update(
             raise ValueError(f"Nonfinite loss: {row['id']}")
         (loss / len(examples)).backward()
         total += loss.item() / len(examples)
-    if anchor_row is not None and (anchor_weight > 0 or anchor_beta_weight > 0):
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            if anchor_beta_weight > 0:
-                kl_loss, _, beta_mean, _ = anchor_kl_nll_and_beta(model, anchor_row, keep_grad=True)
-            else:
-                kl_loss, _ = anchor_kl_and_nll(model, anchor_row)
-                beta_mean = None
-        weighted = anchor_weight * kl_loss
-        if beta_mean is not None and anchor_beta_weight > 0:
-            weighted = weighted + anchor_beta_weight * beta_mean
-        if not torch.isfinite(weighted):
-            raise ValueError(f"Nonfinite anchor loss: {anchor_row['id']}")
-        weighted.backward()
-        total += float(weighted.item())
+    anchor_batch = list(anchor_rows) if anchor_rows is not None else ([anchor_row] if anchor_row is not None else [])
+    router = get_router(model, cfg)
+    if anchor_batch and (anchor_weight > 0 or anchor_beta_weight > 0 or router is not None):
+        for a_row in anchor_batch:
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                with capture_router_features(model) as a_box:
+                    if anchor_beta_weight > 0:
+                        kl_loss, _, beta_mean, _ = anchor_kl_nll_and_beta(model, a_row, keep_grad=True)
+                    else:
+                        kl_loss, _ = anchor_kl_and_nll(model, a_row)
+                        beta_mean = None
+                    z6_anc = a_box.get("z6")
+            weighted = anchor_weight * kl_loss
+            if beta_mean is not None and anchor_beta_weight > 0:
+                weighted = weighted + anchor_beta_weight * beta_mean
+            if router is not None and z6_anc is not None and router_loss_weight > 0:
+                if a_row.get("family") == "cot_anchor":
+                    cot_pos = list(range(int(a_row.get("cot_start", 0)), z6_anc.shape[1]))
+                    r_anc = _router_loss(
+                        router, z6_anc, pos_indices=cot_pos,
+                        target_run=1.0, target_multi=0.0, target_extra=0.0,
+                    )
+                else:
+                    r_anc = _router_loss(router, z6_anc, target_run=0.0)
+                weighted = weighted + router_loss_weight * r_anc
+            weighted = weighted / len(anchor_batch)
+            if not torch.isfinite(weighted):
+                raise ValueError(f"Nonfinite anchor loss: {a_row['id']}")
+            weighted.backward()
+            total += float(weighted.item())
     gradient = torch.nn.utils.clip_grad_norm_(adapter_parameters(model).values(), cfg["clip"], error_if_nonfinite=True)
     optimizer.step()
     scheduler.step()
@@ -353,10 +475,17 @@ def train(cfg, budget, *, smoke=False):
     variants = variants_for(cfg)
     anchor_weight = float(cfg.get("anchor_kl_weight", 0.0))
     anchor_beta_weight = float(cfg.get("anchor_beta_weight", 0.0))
+    cot_anchor_ratio = float(cfg.get("cot_anchor_ratio", 0.0))
+    router_loss_weight = float(cfg.get("router_loss_weight", 1.0))
     anchors = split_rows(cfg, "anchor_train") if (anchor_weight > 0 or anchor_beta_weight > 0) else []
     anchor_val = split_rows(cfg, "anchor_validation")[:(4 if smoke else 32)] if (anchor_weight > 0 or anchor_beta_weight > 0) else []
     path = cfg["work_dir"] / ("phase1-smoke" if smoke else "solver")
     tokenizer = tokenizer_for(cfg)
+    cot_anchors = [_cot_anchor_row(tokenizer, r) for r in split_rows(cfg, "grpo_train")] if cot_anchor_ratio > 0 else []
+    cot_anchor_val = (
+        [_cot_anchor_row(tokenizer, r) for r in split_rows(cfg, "grpo_validation")[:(4 if smoke else 16)]]
+        if cot_anchor_ratio > 0 else []
+    )
     statistics = {}
     if not smoke:
         smoke_path = cfg["work_dir"] / "phase1-smoke" / "metrics.json"
@@ -368,6 +497,7 @@ def train(cfg, budget, *, smoke=False):
     v3_objective = bool(cfg.get("multi_template_train", False))
     max_loops = int(cfg.get("max_extra_loops", 1))
     train_max_loops = int(cfg.get("train_max_loops", max_loops))
+    anchor_loops = int(cfg.get("anchor_loops", train_max_loops))
     for seed in cfg["seeds"][:1] if smoke else cfg["seeds"]:
         rows = list(stream(cfg, "train", seed, forbidden))
         manifest = read_json(cfg["work_dir"] / "data" / "manifest.json")
@@ -389,6 +519,10 @@ def train(cfg, budget, *, smoke=False):
             if anchor_val:
                 with bypass_adapters(model):
                     base_anchor_nll = evaluate_anchor_retention(model.eval(), anchor_val)["anchor_nll"]
+            base_cot_nll = None
+            if cot_anchor_val:
+                with bypass_adapters(model):
+                    base_cot_nll = evaluate_anchor_retention(model.eval(), cot_anchor_val)["anchor_nll"]
             size = cfg["batch_size"]
             steps = 1 if smoke else total_samples // size
             scheduler = get_linear_schedule_with_warmup(optimizer, round(steps * cfg["warmup"]), steps)
@@ -405,6 +539,7 @@ def train(cfg, budget, *, smoke=False):
                         val_metrics = _validate_solver(
                             model, tokenizer, validation, cfg,
                             anchor_val=anchor_val, base_anchor_nll=base_anchor_nll,
+                            cot_anchor_val=cot_anchor_val, base_cot_nll=base_cot_nll,
                         )
                         write_json(metric, {"step": step_number, **val_metrics})
                 if start:
@@ -418,21 +553,56 @@ def train(cfg, budget, *, smoke=False):
                 second_task = "multi" if v3_objective else "answer"
 
                 def objective(row):
+                    router = get_router(model, cfg)
+                    if router is not None:
+                        set_use_router(model, cfg, False)
                     if max_loops > 1 or train_max_loops > 1:
                         set_active_loops(model, cfg, _train_loops(cfg, seed, step, row, "state"))
-                    l_state = loss_for(model, tokenizer, row, "state")
+                    with capture_router_features(model) as state_box:
+                        state_ex = answer_inputs(tokenizer, row["state_prompt"], row["state"], include_eos=True)
+                        s_logits, s_labels = logits_for(model, state_ex)
+                        l_state = torch.nn.functional.cross_entropy(s_logits, s_labels)
+                        z6_state = state_box.get("z6")
                     if max_loops > 1 or train_max_loops > 1:
                         set_active_loops(model, cfg, _train_loops(cfg, seed, step, row, second_task))
-                    l_second = loss_for(model, tokenizer, row, second_task)
+                    with capture_router_features(model) as second_box:
+                        s_field, s_target = TASK_FIELDS[second_task]
+                        second_ex = answer_inputs(tokenizer, row[s_field], row[s_target], include_eos=True)
+                        m_logits, m_labels = logits_for(model, second_ex)
+                        l_second = torch.nn.functional.cross_entropy(m_logits, m_labels)
+                        z6_second = second_box.get("z6")
+                    total_loss = (l_state + l_second) / 2
+                    if router is not None and z6_state is not None and z6_second is not None and router_loss_weight > 0:
+                        r_state = _router_loss(
+                            router, z6_state, pos_indices=[state_ex[1][0]],
+                            target_run=1.0, target_multi=0.0,
+                        )
+                        r_second = _router_loss(
+                            router, z6_second, pos_indices=[second_ex[1][0]],
+                            target_run=1.0,
+                            target_multi=1.0 if second_task == "multi" else 0.0,
+                            target_extra=float(row["depth"] - 2) if second_task == "multi" else None,
+                        )
+                        total_loss = total_loss + router_loss_weight * (r_state + r_second) / 2
                     if max_loops > 1 or train_max_loops > 1:
-                        set_active_loops(model, cfg, train_max_loops)
-                    return (l_state + l_second) / 2
+                        set_active_loops(model, cfg, anchor_loops)
+                    return total_loss
 
-                anchor_row = anchors[(step - 1) % len(anchors)] if anchors else None
+                if smoke and anchors and cot_anchors:
+                    anchor_batch = [anchors[0], cot_anchors[0]]
+                elif cot_anchors and (not anchors or step % 2 == 0):
+                    idx = ((step // 2) - 1) if anchors else (step - 1)
+                    anchor_batch = [cot_anchors[idx % len(cot_anchors)]]
+                elif anchors:
+                    idx = ((step - 1) // 2) if cot_anchors else (step - 1)
+                    anchor_batch = [anchors[idx % len(anchors)]]
+                else:
+                    anchor_batch = []
                 loss, grad = update(model, optimizer, scheduler, cfg,
                                     rows[(step - 1) * size:step * size], objective,
-                                    anchor_row=anchor_row, anchor_weight=anchor_weight,
-                                    anchor_beta_weight=anchor_beta_weight)
+                                    anchor_rows=anchor_batch, anchor_weight=anchor_weight,
+                                    anchor_beta_weight=anchor_beta_weight,
+                                    router_loss_weight=router_loss_weight)
                 torch.cuda.synchronize()
                 seconds = time.monotonic() - t0
                 estimate = max(estimate, seconds)
@@ -451,6 +621,7 @@ def train(cfg, budget, *, smoke=False):
                     val_metrics = _validate_solver(
                         model, tokenizer, validation, cfg,
                         anchor_val=anchor_val, base_anchor_nll=base_anchor_nll,
+                        cot_anchor_val=cot_anchor_val, base_cot_nll=base_cot_nll,
                     )
                     write_json(directory / f"step-{step}" / "validation.json", {"step": step, **val_metrics})
                     betas = {k: v["beta"] for k, v in val_metrics["gates"].items() if "beta" in v}
@@ -478,6 +649,7 @@ def train(cfg, budget, *, smoke=False):
                     val_metrics = _validate_solver(
                         model, tokenizer, check, cfg,
                         anchor_val=anchor_val, base_anchor_nll=base_anchor_nll,
+                        cot_anchor_val=cot_anchor_val, base_cot_nll=base_cot_nll,
                     )
                     torch.cuda.synchronize()
                     write_json(metric, {"step": 1, **val_metrics, "validation_16_seconds": time.monotonic() - t0})
@@ -621,6 +793,7 @@ def evaluate(cfg, budget, stage="solver"):
     ood_by_loop = defaultdict(dict)
     selected_gates = {}
     gate_traces = {}
+    routing_stats = {}
     eval_loops = [int(t) for t in cfg.get("eval_loop_counts", [])]
     max_loops = int(cfg.get("max_extra_loops", 1))
     eval_default_loops = int(cfg.get("eval_default_loops", max_loops))
@@ -637,9 +810,12 @@ def evaluate(cfg, budget, stage="solver"):
                 load_adapter(model, cfg, variant, checkpoint)
                 if mode == variant:
                     selected_gates[f"{variant}-{seed}"] = gate_stats(model, cfg)
+            has_router = variant != "b0" and get_router(model, cfg) is not None
             if variant != "b0":
                 knockout(model, cfg, ko_mode)
                 set_active_loops(model, cfg, eval_default_loops)
+                if has_router:
+                    set_use_router(model, cfg, ko_mode != "zero")
             for split in ("ood", "test"):
                 source = held[split]
                 directory = cfg["work_dir"] / f"{stage}-eval" / mode / str(seed) / split
@@ -659,6 +835,22 @@ def evaluate(cfg, budget, stage="solver"):
                 if free is None:
                     return
                 report[f"{mode}-{seed}"][f"{split}_free"] = free_metrics(free)
+            if mode == variant and has_router:
+                set_use_router(model, cfg, True)
+                p5 = [r for r in held["ood"] if r["family"] == "pointer" and r["depth"] == 5][:48]
+                p6 = [r for r in held["ood"] if r["family"] == "pointer" and r["depth"] == 6][:48]
+                test_ptr = {d: [r for r in held["test"] if r["family"] == "pointer" and r["depth"] == d][:48] for d in (2, 3, 4)}
+                anc_sample = split_rows(cfg, "anchor_validation")[:16]
+                cot_sample = [_cot_anchor_row(tokenizer, r) for r in split_rows(cfg, "grpo_validation")[:16]]
+                routing_stats[f"{variant}-{seed}"] = {
+                    "ood_state": _trace_routed_eval(model, tokenizer, held["ood"][:64], "state_prompt"),
+                    "ood_pointer_d5": _trace_routed_eval(model, tokenizer, p5, "multi_prompt"),
+                    "ood_pointer_d6": _trace_routed_eval(model, tokenizer, p6, "multi_prompt"),
+                    **{f"test_pointer_d{d}": _trace_routed_eval(model, tokenizer, rows_d, "multi_prompt") for d, rows_d in test_ptr.items()},
+                    "anchor_wiki": _trace_routed_anchors(model, anc_sample),
+                    "anchor_cot": _trace_routed_anchors(model, cot_sample),
+                }
+                set_use_router(model, cfg, ko_mode != "zero")
             if mode == variant and variant != "b3" and cfg.get("gate_mode", "scalar") == "state_gated":
                 set_active_loops(model, cfg, eval_default_loops)
                 anchor_sample = split_rows(cfg, "anchor_validation")[:16]
@@ -671,6 +863,8 @@ def evaluate(cfg, budget, stage="solver"):
                     "anchor_beta_by_step": anchor_trace.get("anchor_beta_by_step", []),
                 }
             if eval_loops and mode in LOOPED_VARIANTS:
+                if has_router:
+                    set_use_router(model, cfg, False)
                 ood_rows = held["ood"]
                 loop_report = {}
                 for t in eval_loops:
@@ -684,6 +878,8 @@ def evaluate(cfg, budget, stage="solver"):
                     ood_by_loop[mode, t].update({(seed, row["id"]): row for row in l_rows})
                     loop_report[str(t)] = accuracy(l_rows)
                 set_active_loops(model, cfg, eval_default_loops)
+                if has_router:
+                    set_use_router(model, cfg, ko_mode != "zero")
                 report[f"{mode}-{seed}"]["ood_loop_scaling"] = loop_report
             if mode in variants:
                 natural = journal(cfg["work_dir"] / f"{stage}-eval" / mode / str(seed) / "gsm-free",
@@ -769,6 +965,8 @@ def evaluate(cfg, budget, stage="solver"):
                    "metrics": dict(report)}
     if gate_traces:
         out_payload["gate_traces"] = gate_traces
+    if routing_stats:
+        out_payload["routing_stats"] = routing_stats
     write_json(result_path, out_payload)
 
 

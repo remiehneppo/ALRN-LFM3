@@ -22,8 +22,9 @@ from alrn.latent import phase1
 from alrn.latent.distill import aligned_examples, kl, teacher_targets
 from alrn.latent.runtime import Budget
 from alrn.latent.scoring import final_number, paired, reward, verify_completion
-from alrn.model import (adapter_identity, attach, collect_gate_traces, detach, gate_stats,
-                        load_model, save_adapter, set_active_loops)
+from alrn.model import (adapter_identity, attach, capture_router_features, collect_gate_traces,
+                        detach, gate_stats, get_router, load_model, record_router_decisions,
+                        save_adapter, set_active_loops, set_use_router)
 from alrn.train import optimizer_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,6 +32,7 @@ CFG = config(ROOT / "latent-pilot.toml")
 CFG_V3 = config(ROOT / "latent-pilot-v3.toml")
 CFG_V4 = config(ROOT / "latent-pilot-v4.toml")
 CFG_V5 = config(ROOT / "latent-pilot-v5.toml")
+CFG_V6 = config(ROOT / "latent-pilot-v6.toml")
 
 
 def tiny_lfm3_model(cuda=False):
@@ -377,6 +379,34 @@ class KVShareAndGateTests(unittest.TestCase):
                 torch.testing.assert_close(cat, full, atol=0.25, rtol=0.05)
             finally:
                 detach(model, v5_full_cfg)
+            v6_full_cfg = {**CFG_V6, "layers": [6, 8, 12, 16]}
+            attach(model, v6_full_cfg, "alrn_kvshare")
+            try:
+                router = get_router(model, v6_full_cfg)
+                with torch.no_grad():
+                    torch.manual_seed(0)
+                    for idx in v6_full_cfg["layers"]:
+                        model.model.layers[idx].alrn_adapter.up.weight.normal_(0.0, 0.02)
+                    torch.manual_seed(11)
+                    router.run_head.weight.normal_(0.0, 0.03)
+                    router.multi_head.weight.normal_(0.0, 0.03)
+                    router.multi_head.bias.fill_(0.5)
+                    router.extra_head.weight.normal_(0.0, 0.03)
+                    router.extra_head.bias.fill_(2.0)
+                set_use_router(model, v6_full_cfg, True)
+                with record_router_decisions(model) as recorded:
+                    full = model(ids, use_cache=False).logits
+                self.assertGreaterEqual(len(set(recorded[0].reshape(-1).tolist())), 3)
+                prefix = model(ids[:, :5], use_cache=True)
+                parts = [prefix.logits]
+                for pos in range(5, ids.shape[1]):
+                    parts.append(model(ids[:, pos:pos + 1], past_key_values=prefix.past_key_values, use_cache=True).logits)
+                cat = torch.cat(parts, dim=1)
+                self.assertEqual(prefix.past_key_values.get_seq_length(6), ids.shape[1])
+                self.assertTrue(torch.equal(cat.argmax(-1), full.argmax(-1)))
+                torch.testing.assert_close(cat, full, atol=0.25, rtol=0.05)
+            finally:
+                detach(model, v6_full_cfg)
 
 
 class MultiStepAndTrackATests(unittest.TestCase):
@@ -707,3 +737,122 @@ class StateGatedV5Tests(unittest.TestCase):
             self.assertGreaterEqual(t, need)
             self.assertLessEqual(t, CFG_V5["train_max_loops"])
         self.assertTrue(any(t > min(CFG_V5["max_extra_loops"], r["depth"] - 1) for r, t in zip(rows, multi)))
+
+
+class HardRouterV6Tests(unittest.TestCase):
+    def test_router_stop_grad_and_optimizer_group(self):
+        self.assertIsNone(adapter_identity(CFG_V4, "alrn_kvshare").get("router_mode"))
+        self.assertIsNone(adapter_identity(CFG_V5, "alrn_kvshare").get("router_mode"))
+        self.assertEqual(adapter_identity(CFG_V6, "alrn_kvshare").get("router_mode"), "layer6_hard")
+
+        model = tiny_lfm3_model()
+        tiny_v6 = {**CFG_V6, "rank": 4, "layers": [0, 2]}
+        attach(model, tiny_v6, "alrn_kvshare")
+        try:
+            router = get_router(model, tiny_v6)
+            self.assertIsNotNone(router)
+            self.assertIsNone(model.model.layers[2].alrn_adapter.router)
+            optimizer = optimizer_for(model, tiny_v6)
+            self.assertEqual(len(optimizer.param_groups), 3)
+            router_group = next(g for g in optimizer.param_groups if any(p is router.run_head.weight for p in g["params"]))
+            self.assertAlmostEqual(router_group["lr"], tiny_v6["router_lr"])
+            self.assertAlmostEqual(router_group["weight_decay"], tiny_v6["router_weight_decay"])
+
+            model.activation_checkpointing_enable({"use_reentrant": False})
+            model.train()
+            ids = torch.tensor([[7, 9, 4, 11, 32, 15, 25, 16]])
+            with capture_router_features(model) as box:
+                _ = model(ids, use_cache=False).logits
+                z6 = box["z6"]
+            loss = phase1._router_loss(router, z6, pos_indices=[0, 7], target_run=1.0, target_multi=1.0, target_extra=2.0)
+            loss.backward()
+            for name, param in router.named_parameters():
+                self.assertIsNotNone(param.grad, msg=name)
+                self.assertTrue(torch.isfinite(param.grad).all(), msg=name)
+            for idx in tiny_v6["layers"]:
+                ad = model.model.layers[idx].alrn_adapter
+                self.assertTrue(ad.up.weight.grad is None or ad.up.weight.grad.count_nonzero().item() == 0)
+                self.assertTrue(ad.down.weight.grad is None or ad.down.weight.grad.count_nonzero().item() == 0)
+                self.assertTrue(ad.beta.grad is None or ad.beta.grad.count_nonzero().item() == 0)
+                self.assertTrue(ad.alpha.grad is None or ad.alpha.grad.count_nonzero().item() == 0)
+        finally:
+            detach(model, tiny_v6)
+
+    def test_router_hard_early_exit_skips_pass2_when_zero(self):
+        model = tiny_lfm3_model()
+        ids = torch.tensor([[7, 9, 4, 11, 32, 15, 25, 16]])
+        with torch.no_grad():
+            base_logits = model(ids, use_cache=False).logits
+        tiny_v6 = {**CFG_V6, "rank": 4, "layers": [0, 2]}
+        attach(model, tiny_v6, "alrn_kvshare")
+        try:
+            router = get_router(model, tiny_v6)
+            with torch.no_grad():
+                router.run_head.bias.fill_(-10.0)
+                for idx in tiny_v6["layers"]:
+                    model.model.layers[idx].alrn_adapter.up.weight.normal_(0.0, 0.1)
+            set_use_router(model, tiny_v6, True)
+            calls = Counter()
+            hooks = []
+            for idx in tiny_v6["layers"]:
+                layer = model.model.layers[idx]
+                hooks.append(layer.self_attn.q_proj.register_forward_hook(lambda *_, k=(idx, "q"): calls.update([k])))
+                hooks.append(layer.feed_forward.register_forward_hook(lambda *_, k=(idx, "mlp"): calls.update([k])))
+            try:
+                with torch.no_grad():
+                    routed_logits = model(ids, use_cache=False).logits
+            finally:
+                for h in hooks:
+                    h.remove()
+            for idx in tiny_v6["layers"]:
+                self.assertEqual(calls[idx, "q"], 1)
+                self.assertEqual(calls[idx, "mlp"], 1)
+            torch.testing.assert_close(routed_logits, base_logits, atol=0.0, rtol=0.0)
+        finally:
+            detach(model, tiny_v6)
+
+    def test_router_mixed_per_token_loops_prefill_matches_incremental_cpu(self):
+        model = tiny_lfm3_model()
+        ids = torch.tensor([[7, 9, 4, 11, 32, 15, 25, 16]])
+        tiny_v6 = {**CFG_V6, "rank": 4, "layers": [0, 2]}
+        attach(model, tiny_v6, "alrn_kvshare")
+        try:
+            router = get_router(model, tiny_v6)
+            with torch.no_grad():
+                torch.manual_seed(11)
+                for idx in tiny_v6["layers"]:
+                    model.model.layers[idx].alrn_adapter.up.weight.normal_(0.0, 0.1)
+                router.run_head.weight.normal_(0.0, 0.5)
+                router.multi_head.weight.normal_(0.0, 0.5)
+                router.extra_head.weight.normal_(0.0, 0.5)
+                router.extra_head.bias.fill_(2.0)
+            set_use_router(model, tiny_v6, True)
+            with torch.no_grad():
+                with record_router_decisions(model) as recorded:
+                    full = model(ids, use_cache=False).logits
+                self.assertGreaterEqual(len(set(recorded[0].reshape(-1).tolist())), 3)
+                prefix = model(ids[:, :5], use_cache=True)
+                parts = [prefix.logits]
+                for pos in range(5, ids.shape[1]):
+                    parts.append(model(ids[:, pos:pos + 1], past_key_values=prefix.past_key_values, use_cache=True).logits)
+                self.assertEqual(prefix.past_key_values.get_seq_length(0), ids.shape[1])
+                torch.testing.assert_close(torch.cat(parts, dim=1), full, atol=2e-5, rtol=2e-4)
+        finally:
+            detach(model, tiny_v6)
+
+    def test_cot_anchor_row_formatting(self):
+        tokenizer = tokenizer_for(CFG_V6)
+        row = {
+            "id": "gsm-ex",
+            "prompt": "Alice has 3 apples and buys 2 more. How many apples does Alice have?",
+            "solution": "She starts with 3 apples and adds 2, giving <<3+2=5>>5.\n#### 5",
+            "answer": "5",
+        }
+        anc = phase1._cot_anchor_row(tokenizer, row)
+        self.assertEqual(anc["family"], "cot_anchor")
+        self.assertLessEqual(len(anc["tokens"]), 256)
+        self.assertEqual(anc["tokens"][-1], tokenizer.eos_token_id)
+        self.assertIn(tokenizer.convert_tokens_to_ids("<think>"), anc["tokens"])
+        self.assertIn(tokenizer.convert_tokens_to_ids("</think>"), anc["tokens"])
+        self.assertGreaterEqual(anc["cot_start"], 0)
+        self.assertLess(anc["cot_start"], len(anc["tokens"]) - 1)
