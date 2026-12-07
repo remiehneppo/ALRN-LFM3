@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 import torch
 
-from alrn.latent.v7a import SlotCache, SlotPilot
+from alrn.latent.v7a import SlotCache, SlotPilot, curriculum, first_state
+from alrn.latent.v7a_compress import state_suffix
+from alrn.data import tokenizer_for
 from alrn.model import load_model
 from test_latent import CFG_V4, tiny_lfm3_model
 
@@ -84,6 +86,57 @@ class V7aTests(unittest.TestCase):
                 self.assertTrue(torch.isfinite(parameter.grad).all(), name)
             else:
                 self.assertIsNone(parameter.grad, name)
+
+    def test_state_readout_and_same_slot_loop_knockout(self):
+        cfg = {**CFG_V4, "layers": [0, 2]}
+        prefix = torch.tensor([[7, 8, 9, 10, 11]])
+        tail = torch.tensor([[12]])
+        for arm in ("b3", "local", "block"):
+            with self.subTest(arm=arm):
+                model = tiny_lfm3_model()
+                pilot = SlotPilot(model, cfg, arm, initial_token=14, loops=2)
+                logits, cache, state = pilot(prefix, tail, read_state=True)
+                self.assertEqual(state.shape, logits.shape)
+                state.float().square().mean().backward()
+                adapter = model.model.layers[2].alrn_adapter
+                self.assertGreater(adapter.up.weight.grad.abs().sum().item(), 0)
+                if arm != "b3":
+                    with torch.no_grad():
+                        off, off_cache, off_state = pilot(prefix, tail, use_loops=False, read_state=True)
+                    self.assertEqual(off_cache.get_seq_length(), cache.get_seq_length())
+                    self.assertFalse(torch.allclose(off, logits))
+                    self.assertFalse(torch.allclose(off_state, state))
+
+    def test_curriculum_one_hop_uses_verified_state_without_prompt_hint(self):
+        row = dict(id="train-0", family="state", depth=2, start=4, problem=[("+", 5), ("-", 4)],
+                   multi_prompt="Start at 4. What is the state after exactly 2 steps?", answer="05")
+        warm, = curriculum([row], modulus=11, batch_size=1)
+        self.assertEqual(first_state(row, 11), "09")
+        self.assertEqual(warm["answer"], "09")
+        self.assertEqual(warm["multi_prompt"], "Start at 4. What is the state after exactly 1 step?")
+        self.assertEqual(row["answer"], "05")
+
+    def test_trainable_state_head_has_gradients_and_text_step_decodes(self):
+        model = tiny_lfm3_model()
+        cfg = {**CFG_V4, "layers": [0, 2]}
+        head = torch.nn.Linear(model.config.hidden_size, 11)
+        pilot = SlotPilot(model, cfg, "local", initial_token=14, loops=2, state_head=head)
+        prefix = torch.tensor([[7, 8, 9, 10, 11]])
+        tail = torch.tensor([[12]])
+        _, cache, states = pilot(prefix, tail, read_state=True)
+        self.assertEqual(states.shape, (1, 1, 11))
+        torch.nn.functional.cross_entropy(states[0], torch.tensor([9])).backward()
+        self.assertGreater(head.weight.grad.abs().sum().item(), 0)
+        self.assertGreater(model.model.layers[2].alrn_adapter.up.weight.grad.abs().sum().item(), 0)
+        with torch.no_grad():
+            _, off_cache = pilot(prefix, tail, use_loops=False)
+        self.assertEqual(cache.get_seq_length(), off_cache.get_seq_length())
+        tokenizer = tokenizer_for(CFG_V4)
+        suffix = state_suffix(tokenizer, "09")
+        self.assertEqual(tokenizer.decode(suffix), "\nState after step 1: 09.")
+        marker = tokenizer.encode("\nState after step 1: ", add_special_tokens=False)
+        label = tokenizer.encode("09", add_special_tokens=False)
+        self.assertEqual(suffix[:len(marker) + len(label)], marker + label)
 
     @unittest.skipUnless(os.environ.get("ALRN_FULL_MODEL") == "1", "Requires ALRN_FULL_MODEL=1")
     def test_full_model_block_preserves_b0_text_logits_and_sliding_cache(self):

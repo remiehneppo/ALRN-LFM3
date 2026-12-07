@@ -2,7 +2,7 @@
 
 import argparse
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from time import perf_counter
 
@@ -13,7 +13,7 @@ from transformers import DynamicCache, set_seed
 
 from ..__main__ import exclusive
 from ..common import config, digest, file_hash, identity, read_rows, write_json, write_rows
-from ..data import tokenizer_for, training_example
+from ..data import pointer_states, state_states, tokenizer_for, training_example
 from ..model import (
     _run_attention_pass2_kvshare, attach, bypass_adapters, detach, environment,
     load_model, require_gpu, set_active_loops, set_use_router,
@@ -40,7 +40,7 @@ class SlotCache(DynamicCache):
 
 
 class SlotPilot(torch.nn.Module):
-    def __init__(self, model, cfg, arm, initial_token, loops):
+    def __init__(self, model, cfg, arm, initial_token, loops, *, state_head=None):
         super().__init__()
         if arm not in ARMS or not 1 <= loops <= cfg["max_extra_loops"]:
             raise ValueError("Invalid pilot arm or loop count")
@@ -50,6 +50,7 @@ class SlotPilot(torch.nn.Module):
             raise ValueError("Pilot layers must be unique and in strictly increasing order")
         self.arm = arm
         self.loops = loops
+        self.state_head = state_head
         variant = {"b3": "b3", "local": "alrn_kvshare", "block": "alrn_kvshare"}.get(arm, "b0")
         attach(model, cfg, variant)
         set_active_loops(model, cfg, loops)
@@ -65,7 +66,7 @@ class SlotPilot(torch.nn.Module):
         state = last_hidden.float()
         return state * (self.slot_rms / state.square().mean(dim=-1, keepdim=True).clamp_min(1e-12).sqrt())
 
-    def _block_slot(self, slot, cache):
+    def _block_slot(self, slot, cache, observe):
         layers = [self.model.model.layers[index] for index in self.layers]
         anchors = {}
 
@@ -88,6 +89,8 @@ class SlotPilot(torch.nn.Module):
                     if member.use_sandwich_norm:
                         ffn = member.post_ffn_norm(ffn)
                     output = output + beta.to(output.dtype) * (attended + ffn - output)
+                if observe is not None:
+                    observe(step, output)
             return output
 
         cache.slot_kv = dict.fromkeys(self.layers)
@@ -102,8 +105,10 @@ class SlotPilot(torch.nn.Module):
         finally:
             cache.slot_kv = None
 
-    def forward(self, prefix, tail, *, use_slot=True):
+    def forward(self, prefix, tail, *, use_slot=True, use_loops=True, read_state=False, state_trace=False, observe_state=None):
         """Return teacher-forced logits at tail positions, and the advanced hybrid cache."""
+        if read_state and (not use_slot or self.arm == "b0"):
+            raise ValueError("State readout requires a latent slot")
         cache = SlotCache(self.model.config)
         with torch.no_grad(), bypass_adapters(self.model):
             prefill = self.model.model(prefix, past_key_values=cache, use_cache=True)
@@ -112,16 +117,47 @@ class SlotPilot(torch.nn.Module):
             if self.arm != "static":
                 slot = slot + self._feedback(prefill.last_hidden_state[:, -1:])
             slot = slot.expand(prefix.shape[0], 1, -1).to(prefill.last_hidden_state.dtype)
-            if self.arm == "block":
-                self._block_slot(slot, cache)
+            states = []
+
+            def observe(step, hidden):
+                if state_trace or step == 0:
+                    states.append(hidden)
+
+            if self.arm == "block" and use_loops:
+                self._block_slot(slot, cache, observe if read_state else None)
             else:
-                self.model.model(inputs_embeds=slot, past_key_values=cache, use_cache=True)
-        with bypass_adapters(self.model):
-            tail_logits = [
-                self.model(token, past_key_values=cache, use_cache=True).logits
-                for token in tail.split(1, dim=1)
-            ]
-        return torch.cat(tail_logits, dim=1), cache
+                context = bypass_adapters(self.model) if not use_loops else nullcontext()
+                layer = self.model.model.layers[self.layers[-1]]
+                with context, ExitStack() as stack:
+                    if read_state and use_loops and self.arm == "local":
+                        layer.alrn_adapter.observe_step = observe
+                        stack.callback(delattr, layer.alrn_adapter, "observe_step")
+                        if state_trace:
+                            layer.alrn_adapter.observe_base = lambda hidden: observe(-1, hidden)
+                            stack.callback(delattr, layer.alrn_adapter, "observe_base")
+                    elif read_state:
+                        handle = layer.register_forward_hook(lambda module, args, output: observe(0, output))
+                        stack.callback(handle.remove)
+                    self.model.model(inputs_embeds=slot, past_key_values=cache, use_cache=True)
+        logits = None
+        if tail is not None:
+            with bypass_adapters(self.model):
+                tail_logits = [
+                    self.model(token, past_key_values=cache, use_cache=True).logits
+                    for token in tail.split(1, dim=1)
+                ]
+            logits = torch.cat(tail_logits, dim=1)
+        if read_state:
+            hidden = torch.cat(states, dim=1) if state_trace else states[0]
+            if observe_state is not None:
+                observe_state(hidden)
+            normalized = self.model.model.embedding_norm(hidden)
+            if self.state_head is None:
+                state_logits = self.model.get_output_embeddings()(normalized)
+            else:
+                state_logits = self.state_head(normalized.float())
+            return logits, cache, state_logits
+        return logits, cache
 
 
 def example(tokenizer, row):
@@ -141,6 +177,40 @@ def example(tokenizer, row):
     )
 
 
+def first_state(row, modulus):
+    if row["family"] == "pointer":
+        return pointer_states(row["problem"], row["start"], 1)[1]
+    return f'{state_states(row["problem"], row["start"], 1, modulus)[1]:02}'
+
+
+def curriculum(rows, modulus, batch_size):
+    # Warm up on one-hop versions of independent depth-2 examples, then mix depth 2–4.
+    short = [row for row in rows if row["depth"] == 2]
+    warm_ids = {row["id"] for row in short[:2 * batch_size]}
+    warm = []
+    for row in short[:2 * batch_size]:
+        prefix, sep, _ = row["multi_prompt"].rpartition(" What is the state after exactly ")
+        if not sep:
+            raise ValueError(f"Missing depth question in {row['id']}")
+        warm.append(dict(row, depth=1, answer=first_state(row, modulus), multi_prompt=f"{prefix}{sep}1 step?"))
+    two_hop = short[2 * batch_size:4 * batch_size]
+    scheduled_ids = warm_ids | {row["id"] for row in two_hop}
+    return warm + two_hop + [row for row in rows if row["id"] not in scheduled_ids]
+
+
+def pilot_arms(cfg):
+    if not cfg.get("state_readout_weight", 0):
+        return [(arm, arm, False) for arm in ARMS]
+    return [(f"{arm}-{loss}", arm, loss == "state")
+            for arm in ("b3", "local", "block") for loss in ("final", "state")]
+
+
+def scored_arms(cfg):
+    arms = [(name, arm) for name, arm, _ in pilot_arms(cfg)]
+    return arms + [(f"{name}-off", arm) for name, arm, aux in pilot_arms(cfg)
+                   if aux and arm in ("local", "block")]
+
+
 def run(cfg, output, *, smoke, budget):
     require_gpu()
     tokenizer = tokenizer_for(cfg)
@@ -148,11 +218,18 @@ def run(cfg, output, *, smoke, budget):
     seed, = cfg["seeds"]
     splits = {name: list(stream(cfg, name, cfg["data_seed"])) for name in ("validation", "test", "ood")}
     train = list(stream(cfg, "train", seed, forbidden_prompts(splits)))
+    if cfg.get("state_readout_weight", 0):
+        train = curriculum(train, cfg["state_modulus"], cfg["batch_size"])
+        splits = {name: rows[:cfg["curriculum_eval_rows"]] for name, rows in splits.items()}
     if smoke:
-        train = train[:12]
+        train = train[:6] + train[-6:] if cfg.get("state_readout_weight", 0) else train[:12]
         splits = {name: rows[:12] for name, rows in splits.items()}
     datasets = {name: [(row, example(tokenizer, row)) for row in rows]
                 for name, rows in {"train": train, **splits}.items()}
+    readout_targets = {
+        row["id"]: tokenizer.encode(first_state(row, cfg["state_modulus"]), add_special_tokens=False)[0]
+        for rows in datasets.values() for row, _ in rows
+    } if cfg.get("state_readout_weight", 0) else {}
     output.mkdir(parents=True)
     package = Path(__file__).resolve().parents[1]
     sources = ("latent/v7a.py", "latent/data.py", "data.py", "model.py", "train.py", "report.py")
@@ -172,7 +249,7 @@ def run(cfg, output, *, smoke, budget):
     def tensor(ids):
         return torch.tensor([ids], device=device)
 
-    for arm in ARMS:
+    for name, arm, aux in pilot_arms(cfg):
         set_seed(seed)
         torch.cuda.reset_peak_memory_stats()
         pilot = SlotPilot(model, cfg, arm, initial_token, cfg["slot_loops"])
@@ -190,15 +267,21 @@ def run(cfg, output, *, smoke, budget):
             optimizer.zero_grad(set_to_none=True)
             batches = datasets["train"]
             losses = []
-            for index, (_, (prefix, tail, targets, _)) in enumerate(batches):
+            for index, (row, (prefix, tail, targets, allowed)) in enumerate(batches):
                 if not budget.available():
                     raise TimeoutError("GPU budget reached while training v7a")
-                logits, cache = pilot(tensor(prefix), tensor(tail))
-                loss = torch.nn.functional.cross_entropy(logits[0].float(), tensor(targets)[0])
+                use_aux = aux and row["depth"] > 1
+                outputs = pilot(tensor(prefix), tensor(tail), read_state=use_aux)
+                loss = torch.nn.functional.cross_entropy(outputs[0][0].float(), tensor(targets)[0])
+                if use_aux:
+                    state_target = tensor([allowed.index(readout_targets[row["id"]])])[0]
+                    state_loss = torch.nn.functional.cross_entropy(outputs[2][0, 0, allowed].float().unsqueeze(0), state_target)
+                    loss = loss + cfg["state_readout_weight"] * state_loss
+                    del state_loss
                 losses.append(loss.detach())
                 start = index - index % cfg["batch_size"]
                 (loss / min(cfg["batch_size"], len(batches) - start)).backward()
-                del logits, loss, cache
+                del outputs, loss
                 if (index + 1) % cfg["batch_size"] == 0 or index + 1 == len(batches):
                     grad = torch.nn.utils.clip_grad_norm_(parameters.values(), cfg["clip"], error_if_nonfinite=True)
                     optimizer.step()
@@ -207,41 +290,49 @@ def run(cfg, output, *, smoke, budget):
                                    "grad_norm": grad.item()})
                     losses.clear()
                     if len(record) % 8 == 0 or index + 1 == len(batches):
-                        print(f"{arm}: trained {index + 1}/{len(batches)}, loss={record[-1]['mean_loss']:.3f}", flush=True)
-            weights = output / f"{arm}.safetensors"
+                        print(f"{name}: trained {index + 1}/{len(batches)}, loss={record[-1]['mean_loss']:.3f}", flush=True)
+            weights = output / f"{name}.safetensors"
             save_file({name: p.detach().cpu() for name, p in parameters.items()}, weights)
             weights_sha256 = file_hash(weights)
-            write_rows(output / f"{arm}-train.jsonl", record)
+            write_rows(output / f"{name}-train.jsonl", record)
             del optimizer
-        metrics = evaluate(pilot, datasets, output, budget)
-        report[arm] = dict(metrics=metrics, updates=len(record), weights_sha256=weights_sha256,
+        metrics = evaluate(pilot, datasets, output, budget, name=name, readout_targets=readout_targets)
+        report[name] = dict(metrics=metrics, updates=len(record), weights_sha256=weights_sha256,
                            trainable=sum(p.numel() for p in parameters.values()),
                            slot_positions=int(arm != "b0"),
                            extra_attention_passes=len(cfg["layers"]) * cfg["slot_loops"] if arm in ("local", "block") else 0,
                            peak_allocated_mib=torch.cuda.max_memory_allocated() / 2**20)
         write_json(output / "report.json", report)
-        print(f"{arm}: updates={len(record)}, peak={report[arm]['peak_allocated_mib']:.0f} MiB", flush=True)
+        print(f"{name}: updates={len(record)}, peak={report[name]['peak_allocated_mib']:.0f} MiB", flush=True)
+        if aux and arm in ("local", "block"):
+            off = f"{name}-off"
+            report[off] = dict(report[name], metrics=evaluate(pilot, datasets, output, budget, name=off, use_loops=False,
+                                                             readout_targets=readout_targets),
+                               extra_attention_passes=0)
+            write_json(output / "report.json", report)
         detach(model, cfg)
     write_json(output / "paired.json", paired_results(output, cfg, seed))
 
 
 def paired_results(output, cfg, seed):
     result = {}
+    arms = dict(scored_arms(cfg))
+    baseline = next(iter(arms))
     for split in ("validation", "test", "ood"):
-        rows = {arm: read_rows(output / f"{arm}-{split}.jsonl") for arm in ARMS}
-        baseline_ids = [r["id"] for r in rows["b0"]]
-        for arm in ARMS[1:]:
+        rows = {arm: read_rows(output / f"{arm}-{split}.jsonl") for arm in arms}
+        baseline_ids = [r["id"] for r in rows[baseline]]
+        for arm in arms:
             if [r["id"] for r in rows[arm]] != baseline_ids:
                 raise ValueError(f"Mismatched {split} IDs for {arm}")
         groups = defaultdict(list)
-        for index, row in enumerate(rows["b0"]):
+        for index, row in enumerate(rows[baseline]):
             groups[f"{row['family']}:{row['depth']}"].append(index)
         result[split] = {}
         for stratum, indices in groups.items():
             values = {
-                arm: np.array([[rows[arm][i]["multi"], int(arm != "b0"), rows[arm][i]["seconds"]]
+                arm: np.array([[rows[arm][i]["multi"], int(arms[arm] != "b0"), rows[arm][i]["seconds"]]
                                for i in indices])
-                for arm in ARMS
+                for arm in arms
             }
             paired = comparison(values, [np.arange(len(indices))], cfg["bootstrap_draws"], seed)
             for group in ("metrics", "comparisons"):
@@ -252,12 +343,13 @@ def paired_results(output, cfg, seed):
 
 
 @torch.inference_mode()
-def evaluate(pilot, datasets, output, budget):
+def evaluate(pilot, datasets, output, budget, *, name, readout_targets, use_loops=True):
     metrics = {}
     device = pilot.model.device
     for split in ("validation", "test", "ood"):
         samples = []
         strata = defaultdict(list)
+        states = defaultdict(list)
         for row, (prefix, tail, targets, allowed) in datasets[split]:
             if not budget.available():
                 raise TimeoutError("GPU budget reached while evaluating v7a")
@@ -265,18 +357,27 @@ def evaluate(pilot, datasets, output, budget):
             tail_ids = torch.tensor([[tail[0]]], device=device)
             torch.cuda.synchronize()
             start = perf_counter()
-            logits, _ = pilot(prefix_ids, tail_ids)
+            outputs = pilot(prefix_ids, tail_ids, use_loops=use_loops, read_state=bool(readout_targets))
+            logits = outputs[0]
             torch.cuda.synchronize()
             elapsed = perf_counter() - start
             prediction = allowed[logits[0, 0, allowed].argmax().item()]
             hit = prediction == targets[0]
             samples.append(dict(id=row["id"], family=row["family"], depth=row["depth"],
                                 template=row["template"], multi=hit, prediction_token=prediction, seconds=elapsed))
-            strata[f"{row['family']}:{row['depth']}"].append(hit)
-        write_rows(output / f"{pilot.arm}-{split}.jsonl", samples)
-        print(f"{pilot.arm}: scored {split} ({len(samples)} cases)", flush=True)
+            group = f"{row['family']}:{row['depth']}"
+            strata[group].append(hit)
+            if readout_targets:
+                state_pred = allowed[outputs[2][0, 0, allowed].argmax().item()]
+                state_hit = state_pred == readout_targets[row["id"]]
+                samples[-1]["first_state_correct"] = state_hit
+                states[group].append(state_hit)
+        write_rows(output / f"{name}-{split}.jsonl", samples)
+        print(f"{name}: scored {split} ({len(samples)} cases)", flush=True)
         metrics[split] = {name: {"n": len(hits), "accuracy": sum(hits) / len(hits)}
                           for name, hits in sorted(strata.items())}
+        for group, hits in states.items():
+            metrics[split][group]["first_state_accuracy"] = sum(hits) / len(hits)
     return metrics
 
 

@@ -7,7 +7,69 @@ Tài liệu này tổng hợp kết quả thực nghiệm từ các phiên bản
 
 ---
 
-## Quyết định triển khai sau tiền kiểm v7
+## Kết quả V7a hiện tại và điểm tiếp tục nghiên cứu
+
+**Trạng thái hiện tại.** Các phép thử một slot ép trên bài cộng modulo chưa qua cổng tổng quát hóa. LFM3 sinh văn bản tự giải đúng phần lớn đề trên cùng tập kiểm tra, và có tín hiệu phân biệt vết tính đúng/sai ở tầng cuối. Các cách truyền tín hiệu đã thử chưa làm tăng độ chính xác số dư của slot trên cặp mới. Pha chuỗi depth 2–3 mới được kiểm tra bằng smoke. Sinh latent tự do, tự dừng, nén thinking, latency và GRPO vẫn chờ cổng. Phần tiền kiểm bên dưới lưu lịch sử dẫn tới các thí nghiệm này.
+
+### Thiết lập và cách đọc số liệu
+
+- Backbone `LiquidAI/LFM3-1.7B` đóng băng, revision `1da06bec6a819da10b54c67e5c90972b46d81871`, renderer bật `enable_thinking=True`. Cấu hình phổ biến dùng rank 16, attention layers `[6, 8, 12, 16]`, một slot ép và hai lượt local KVShare. Seed 42 dùng để phát triển. Các lượt xác nhận ghi seed cụ thể trong `locked.json`. [Cấu hình gốc](../latent-pilot-v7a-generalize.toml)
+- **Cặp mới** là một tổ hợp đầu vào giữ riêng. Ở các phép thử giám sát tổng và độ phủ tổng, tách theo cặp không thứ tự, kể cả khi đổi chỗ hai toán hạng hoặc đổi mô-đun. **Toán hạng mới** là giá trị chưa gặp ở vị trí toán hạng. **Mẫu câu mới** giữ nguyên bài toán và đổi cách diễn đạt.
+- Tỷ số đúng/tổng trong bảng gộp các lần chấm theo seed khi có nhiều seed. Bootstrap giữ các seed cùng nhau và, ở hai lượt gần nhất, gộp hai cách viết của cùng cặp không thứ tự. Khoảng tin cậy vì vậy phản ánh số cụm bài, với trọng số khác tỷ lệ gộp theo từng đề. Các hàng giữa những pilot khác split hoặc khác lịch cập nhật chỉ dùng để theo dõi tiến trình.
+- Báo cáo JSON, dữ liệu split và dự đoán từng bài trong `runs/` là nguồn số liệu. Các artifact này được Git bỏ qua và có trên máy đã chạy. Khi chuyển máy, cần chuyển thư mục run cùng checkpoint và checksum. Tên run sửa hoặc chạy lại trong bảng trỏ đến bản hoàn tất. Các thư mục lượt dừng giữa chừng và smoke chỉ dùng để truy vết kỹ thuật.
+
+### Từ ngoại suy toán hạng đến thử tín hiệu huấn luyện slot
+
+| Phép thử | Kết quả chính | Điểm rút ra |
+|---|---|---|
+| Một phép, tiền kiểm seed 42 | KVShare 5/66 khi bật loop, 4/66 khi tắt trên phép tính giữ riêng. Probe nhỏ khớp 11/11 bài cộng cố định đã gặp. | Đường cập nhật học được ví dụ đã gặp. Dữ liệu này chưa chứng minh khả năng ngoại suy. [Atomic](../runs/v7a-atomic-seed42-01/report.json) |
+| Ngoại suy toán hạng, ba seed | KVShare đạt 33,77% train, 1,52% toán hạng mới trên mẫu câu quen, 6,06% khi đổi cả mẫu câu. Adapter một lượt lần lượt đạt 40,69%, 12,12%, 10,61%. Tắt loop ở cùng checkpoint đạt 9,09% trên nhóm mẫu câu mới. KVShare kém adapter 4,55 điểm phần trăm, CI 95% [−10,61; +1,52]. | Trượt cổng 50% trung bình, 40% mỗi seed và lợi thế ghép cặp dương. LR khóa ở `2e-4` cho KVShare và `1e-3` cho adapter. [Báo cáo](../runs/v7a-generalize-pilot-01/report.json), [cấu hình khóa](../runs/v7a-generalize-pilot-01/locked.json) |
+| Chẩn đoán hai split phát triển, xác nhận seed 123 và 2026 | `b0` tự giải 17/17 cặp mới và 21/22 toán hạng mới trong dạng công thức. Đầu đọc tuyến tính tầng 16, adapter một lượt và KVShare đạt lần lượt 2/34, 2/34 và 1/34 cặp mới. Với mẫu mặt đồng hồ, `b0` đạt 0/22 ở trần 256 token vì cả 22 bài chưa đóng thinking, rồi đạt 18/22 ở trần 1.024. | Dạng diễn đạt và ngân sách sinh đều ảnh hưởng đến đối chứng văn bản. Cấu hình được chốt ở 50 bước dựa trên NLL validation của hai split. [Báo cáo](../runs/v7a-diagnose-pilot-01/report.json), [kiểm tra trần token](../runs/v7a-diagnose-pilot-01/text-wording-cap1024.json) |
+| Distill hidden state tại `</think>` từ vết tính đúng | Trên cặp mới, ghép đúng đạt 3/51, chỉ nhãn đáp án đạt 4/51. Chênh lệch −1,96 điểm phần trăm, CI 95% [−5,88; 0,00]. Loss căn chỉnh giảm trong dev, trong khi điểm test thấp. | Cosine của vector teacher cùng đáp án chỉ cao hơn khác đáp án khoảng 0,0006–0,0016. Trừ vector trung bình của split làm khoảng cách tăng, tạo giả thuyết về thành phần chung ở vị trí đọc. [Báo cáo](../runs/v7a-distill-pilot-01/report.json), [phân tích teacher](../runs/v7a-distill-pilot-01/teacher-geometry.json) |
+| Distill hiệu hidden state có vết đúng trừ vết trống | Cả nhãn đáp án, ghép đúng, và xáo trộn đều đạt 1/54 cặp mới. Cosine của slot đã học với vector đúng và vector xáo trộn đều khoảng 0,855, chênh khoảng 0,0001. | Hiệu vector vẫn mang hướng chung. Đối chứng cuối dùng hoán vị có seed, bảo toàn bộ vector và luôn ghép khác đáp án. [Báo cáo](../runs/v7a-residual-pilot-02/report.json), [audit căn chỉnh](../runs/v7a-residual-pilot-02/alignment-audit.json) |
+
+### Teacher phân biệt vết và chọn đáp án
+
+- **Probe đúng–sai.** Hai vết cùng đề, cùng số token, cùng vị trí `</think>` và chỉ khác một token ở kết quả cuối. Đổi đáp án hai chiều cân bằng tần suất token ứng viên. Tầng 16 trên mod 11 đạt 81,85% cặp mới và 68,64% toán hạng mới, trượt ngưỡng 70%. Tách theo số lần trừ mô-đun cho thấy nhánh không cần trừ đạt 100%, trong đó đáp án trùng tổng xuất hiện ở dòng trước. [Probe gốc](../runs/v7a-trace-probe-01/report.json), [transfer gốc](../runs/v7a-trace-transfer-01/report.json)
+- **Probe chỉ trên bài cần trừ.** Tầng 16 đạt 60,29% cặp mới và 51,72% toán hạng mới trên mod 11. Tầng 23 đạt 82,35% và 77,01%. Giữ nguyên hướng tầng 23 khi chuyển sang mod 13 đạt 80,61% với toán hạng 1–10 và 72,52% với toán hạng 11–12. CI 95% nhóm 11–12 là [60,5%; 83,9%]. Đây là tỷ lệ xếp vết đúng cao hơn một vết sai trong cùng đề. [Wrap-only](../runs/v7a-trace-probe-wrap-01/report.json), [transfer mod 13](../runs/v7a-trace-transfer-wrap-01/report.json)
+- **Distill điểm đúng–sai thành nhãn mềm.** Hướng tầng 23 đưa đáp án đúng lên đầu trên 16/32 bài train xác nhận. Sau 25 bước chung, slot đạt 4/27 cặp mới khi ghép đúng, 4/27 khi xáo trộn, và 5/27 khi chỉ dùng đáp án. [Xếp hạng teacher](../runs/v7a-trace-distill-pilot-01/confirm/teacher.json), [báo cáo slot](../runs/v7a-trace-distill-pilot-01/report.json)
+- **Xếp hạng trực tiếp toàn bộ ứng viên.** Fit trên mod 7/9/12/15 với toán hạng tối đa 10, chọn tầng và regularization trên mod 8/10. Bộ listwise chọn tầng 23, penalty 0,01 và đạt 56/73 trên dev. Trên mod 11, mod 13, và mod 13 với toán hạng 11–12, top-1 của hướng cũ lần lượt là 14/38, 31/78, 5/23. Listwise đạt 18/38, 38/78, 6/23. CI cải thiện chứa 0 ở cả ba nhóm. [Bộ xếp hạng](../runs/v7a-trace-rank-02/report.json), [audit top-3](../runs/v7a-trace-rank-02/ranking-audit.json)
+- **Đối chứng văn bản và distillation đáp án.** `b0` tự giải đúng 38/38, 72/78 và 21/23 trên cùng ba nhóm. Trên train của slot, teacher sinh đáp án đúng cho 32/32 bài và phân phối đã căn chỉnh dành trung bình 98,2% xác suất cho đáp án đúng. Sau 25 bước, slot ghép đúng đạt 4/27 cặp mới, bằng xáo trộn và thấp hơn 5/27 của nhãn đáp án. Tín hiệu KL đo được tập trung vào nhãn cuối. [Đối chứng văn bản](../runs/v7a-trace-rank-text-01/report.json), [báo cáo slot](../runs/v7a-text-teacher-pilot-01/report.json), [audit phân phối](../runs/v7a-text-teacher-pilot-01/teacher-distribution-audit.json)
+
+### Giám sát tổng và phép thử độ phủ
+
+Ở lượt giám sát quá trình, đọc tổng `a+b` sau vòng bổ sung thứ nhất và số dư sau vòng thứ hai. Trên 26 đề cặp mới thuộc 14 cặp không thứ tự, gộp ba seed, nhánh đáp án, tổng xáo trộn và tổng đúng lần lượt đạt 10/78, 10/78 và 9/78 số dư đúng. Đầu đọc phân loại tổng đạt 0/78 ở cả ba nhánh. Đầu đọc hồi quy hậu kiểm ở nhánh tổng đúng đọc đúng 25/48 trường hợp có mức tổng đã gặp, và 1/30 khi mức tổng chưa gặp. Cả ba nhánh đều đạt 0/30 số dư đúng ở nhóm tổng chưa gặp. Việc đọc được giá trị bằng hồi quy là bằng chứng về khả năng giải mã, chưa đủ để xác nhận mô hình dùng giá trị đó trong vòng thứ hai. [Báo cáo giám sát tổng](../runs/v7a-process-pilot-02/report.json), [audit đầu đọc](../runs/v7a-process-pilot-02/sum-readout-audit.json)
+
+Lượt độ phủ giữ nguyên các đề kiểm tra để đối chiếu cơ chế. Mỗi tập xác nhận có thêm 15 ví dụ, cân bằng theo mô-đun và việc có toán hạng 0. Tập phủ rộng có đúng ba ví dụ cho mỗi mức tổng 15, 17, 18, 19 và 20. Tập đối chứng bổ sung khối lượng ở các mức đã có. Các tổ hợp giữ riêng vẫn bị loại khỏi train qua mọi mô-đun. Hai tập được so cùng seed, cùng 25 bước đã khóa, với và không có loss tổng. [Độ phủ](../runs/v7a-sum-coverage-pilot-01/confirm/coverage.json), [cấu hình khóa](../runs/v7a-sum-coverage-pilot-01/locked.json)
+
+| Nhánh | Số dư đúng, toàn bộ cặp mới | Số dư đúng, các mức tổng từng thiếu | Đọc đúng tổng ở các mức từng thiếu |
+|---|---:|---:|---:|
+| Thêm bài ở mức tổng đã gặp, chỉ đáp án | 8/78 | 1/30 | 0/30 |
+| Thêm bài ở mức tổng đã gặp, thêm loss tổng | 9/78 | 0/30 | 0/30 |
+| Phủ đủ mức tổng, chỉ đáp án | 7/78 | 1/30 | 0/30 |
+| Phủ đủ mức tổng, thêm loss tổng | 8/78 | 2/30 | 0/30 |
+
+So theo cụm, nhánh phủ đủ với loss tổng kém đối chứng cùng khối lượng có loss tổng khoảng 1,19 điểm phần trăm, CI 95% [−11,90; +10,71]. Tăng từ 25 đến 150 cập nhật trên dev đưa accuracy train lên 88–92% trong khi NLL cặp mới tăng ở cả bốn nhánh. Ba ví dụ trên mỗi mức tổng đủ để phủ nhãn, nhưng phép thử chưa cho thấy chúng đủ để học cách ghép các toán hạng. Đây là phép đo cơ chế trên bộ đề tái sử dụng. [Báo cáo độ phủ](../runs/v7a-sum-coverage-pilot-01/report.json), [log dev nhánh phủ và loss tổng](../runs/v7a-sum-coverage-pilot-01/develop/coverage-process/training.jsonl)
+
+### Tiếp tục từ đây
+
+1. **Xây tập phát triển có nhiều cặp khác nhau trên mỗi mức tổng.** Phân biệt độ phủ nhãn, số cặp duy nhất trên từng mức và số mẫu diễn đạt. Dùng cùng ngân sách và cùng bộ đề phát triển để so tăng số cặp với tăng số bước. Giữ một bộ xác nhận chưa dùng, tách theo cặp không thứ tự xuyên mô-đun. Kiểm tra riêng cặp mới với tổng đã gặp và tổng thật sự chưa gặp.
+2. **Đo việc học phép cộng trước khi tối ưu tiếp vòng lặp.** Giữ đầu đọc hậu kiểm chung giữa các nhánh. Có thể dùng hồi quy hoặc loss có thứ tự cho tổng để chấm sai số số học và ngoại suy giá trị. Chấm riêng tổng, số dư và tỷ lệ cả hai đúng, kèm đường cong train/dev. Nếu tổng đọc tốt hơn mà số dư vẫn thấp, chạy đối chứng cấp tổng đúng để kiểm tra riêng bước lấy dư.
+3. **Giữ cổng một phép trước khi chuyển sang chuỗi.** Đóng băng split, seed, quy tắc checkpoint, ngân sách và thước đo trước khi đọc test. Xác nhận lợi thế trên đáp án cuối với đối chứng cùng ngân sách, khoảng tin cậy ghép cặp và báo cáo theo seed. Theo kế hoạch đã phê duyệt, chuỗi còn cần lợi thế ở cả depth 2 và 3. Đường chạy smoke hiện có kiểm tra kỹ thuật ba mức vòng và khối giải tiếp nhận trạng thái đúng. [Chain smoke](../runs/v7a-generalize-smoke-03/chain/report.json)
+4. **Bàn giao artifact.** Giữ `locked.json`, manifest, split JSONL, log train, checkpoint `safetensors`, dự đoán và báo cáo theo cùng thư mục run. Xác minh hash trước khi so lại. CUDA preflight của lượt hiện tại kiểm tra parity text với `b0`, gradient hữu hạn, reload chính xác và số lần ghi KV/cập nhật convolution. Suite model thật của lượt độ phủ có 56 test đạt và 2 bỏ qua. [Preflight](../runs/v7a-sum-coverage-pilot-01/preflight/report.json)
+
+Tái lập lượt độ phủ bằng thư mục output mới. Các lệnh cho từng pilot trước nằm trong [README](../README.md#pilot-v7a).
+
+```sh
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v7a_sum_coverage \
+  --smoke --output runs/v7a-sum-coverage-replay-smoke
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v7a_sum_coverage \
+  --output runs/v7a-sum-coverage-replay
+```
+
+---
+
+## Quyết định triển khai sau tiền kiểm v7 (lịch sử)
 
 **Pilot synthetic một seed đã tách giá trị của vị trí latent khỏi giá trị của block lặp.** Kết quả từ v3–v6 cho thấy KVShare hỗ trợ truy xuất con trỏ và có lúc rút ngắn CoT. Bằng chứng hiện tại về phép tính hợp thành modulo 11 yếu hơn. Chỉ mở rộng sang ba seed, nén CoT và GRPO theo thứ tự các cổng bên dưới.
 
@@ -29,6 +91,65 @@ Mỗi ô có 150 bài. Với mod 11, block trừ local là −0,67 điểm phầ
 **Quyết định sàng lọc.** Giữ v7a ở mức prototype kỹ thuật. Tiêu chí accuracy H10 chưa đạt trong lần chạy 384 mẫu. Cấu hình cố định hai vòng và chỉ giám sát đáp án plus EOS, do đó chưa đánh giá hiệu quả của curriculum trạng thái trung gian hoặc ba seed. Thử nghiệm synthetic tiếp theo có giá trị phân biệt là thêm cùng tín hiệu trạng thái trung gian đã xác minh cho B3, local và block, chọn cấu hình trên dev, rồi chấm `multi` trên holdout không có gợi ý. Hoãn mở v7b/v7c theo cổng đã định.
 
 Checkpoint, manifest, log train theo nhánh, kết quả từng bài và báo cáo ghép cặp nằm trong `runs/v7a-seed42-01/`. CI được bootstrap theo ID trong từng độ sâu với 10.000 lượt lấy mẫu và một seed huấn luyện. Timing ghi nối tiếp từng nhánh trên đường chấm đáp án cưỡng bức, dùng để chẩn đoán. Benchmark latency ghép cặp, tách depth/template và xác nhận ba seed vẫn nằm ở bước xác nhận.
+
+### Thử curriculum với loss trạng thái bước đầu
+
+Lần chạy `runs/v7a-state-seed42-02/` dùng seed 42, 384 mẫu và 24 cập nhật cho mỗi nhánh. B3, local KVShare và block KVShare đều học theo cùng thứ tự một bước, hai bước rồi trộn depth 2–4. Mỗi kiến trúc có một nhánh chỉ dùng đáp án cuối và một nhánh thêm loss trạng thái bước đầu qua LM head đóng băng. Nhánh tắt loop dùng cùng checkpoint và cùng slot. Validation, test và OOD có 120 mẫu mỗi split. Bảng chỉ lấy 60 bài mod 11 OOD, chia đều depth 5 và 6.
+
+| Nhánh | Đúng trạng thái bước đầu | Đúng đáp án cuối |
+| --- | ---: | ---: |
+| B3 chỉ đáp án | 11,7% | 10,0% |
+| B3 thêm loss trạng thái | 11,7% | 13,3% |
+| Local chỉ đáp án | 13,3% | 15,0% |
+| Local thêm loss trạng thái | 8,3% | 6,7% |
+| Local cùng checkpoint, tắt loop | 0,0% | 15,0% |
+| Block chỉ đáp án | 5,0% | 11,7% |
+| Block thêm loss trạng thái | 1,7% | 10,0% |
+| Block cùng checkpoint, tắt loop | 3,3% | 15,0% |
+
+Thêm loss trạng thái với LM head đóng băng ở cấu hình này chưa cải thiện kết quả local hoặc block. Các CI 95% của chênh lệch `-state` và `-final` trên local và block đều chứa 0 ở từng độ sâu. Khi tắt loop, điểm tổng trên 60 bài tăng ở cả hai checkpoint `-state`. CI của chênh lệch bật/tắt từng độ sâu cũng chứa 0. Phép đo trạng thái của nhánh tắt loop lấy hidden state ở tầng cuối của cụm thử nghiệm, vì nhánh đó không có đầu ra sau lượt lặp thứ nhất. H10 chưa đạt. Một phép thử chẩn đoán tiếp theo là fit đầu đọc trạng thái nhỏ trên hidden state rồi chấm một bước trên dev, để phân biệt giới hạn của đầu đọc từ vựng đóng băng và giới hạn biểu diễn của loop.
+
+### Thử thay một bước reasoning bằng một slot latent
+
+`runs/v7a-compress-seed42-01/` ghi một pilot mod 11 depth 2–3 với 384 bài train, 24 cập nhật, 80 bài validation và 100 bài test. Local KVShare chạy hai lượt bổ sung trên một slot. Đầu đọc tuyến tính 11 lớp học trạng thái đúng sau lượt đầu, song song với loss đáp án cuối và EOS. Dòng trạng thái bằng chữ chiếm 10 vị trí. Phép thử ép vị trí latent và thẻ đóng thinking, nên số vị trí đo độ dài của đoạn thay thế trong thiết kế.
+
+| Cấu hình chấm | Validation | Test |
+| --- | ---: | ---: |
+| Backbone trả lời trực tiếp | 9/80 | 7/100 |
+| Dòng trạng thái do backbone dự đoán | 10/80 | 5/100 |
+| Dòng trạng thái đúng | 7/80 | 5/100 |
+| Một slot latent, tắt loop | 9/80 | 7/100 |
+| Một slot latent, bật loop | 7/80 | 10/100 |
+
+Bật loop hơn tắt loop 3 điểm phần trăm trên test (CI 95% [−5; +11]) và thấp hơn 2,5 điểm trên validation (CI [−12,5; +7,5]). Đầu đọc tại slot bật loop đạt 7/80 trên validation và 8/100 trên test. Đối chứng dùng dòng trạng thái đúng cũng chưa cải thiện đáp án so với backbone trả lời trực tiếp. Vì vậy phép thử hiện chưa xác nhận loop thay thế được một bước reasoning hữu ích. Trước khi thử trên CoT tự sinh, cần xác lập đối chứng dương bằng cách huấn luyện đường trả lời tiếp từ một trạng thái được cung cấp, xác nhận nó giải được phần bài còn lại, rồi kiểm tra latent có truyền được thông tin tương đương. Chưa đo khả năng tự dừng, giảm thinking token khi sinh tự do hay latency.
+
+### Huấn luyện khối giải tiếp và thay trạng thái đầu bằng latent
+
+`alrn/latent/v7a_continue.py` huấn luyện một khối chuyển dùng chung trên 363 bộ (trạng thái, phép toán, toán hạng) của mod 11. Các phép một bước đều nằm trong bảng train. Validation và test kiểm tra ghép nhiều phép trên các đề giữ riêng. Cả hai nhánh nhận danh sách phép còn lại theo thứ tự do bộ sinh cung cấp. Đối chứng nhận trạng thái đúng sau bước đầu. Nhánh latent nhận phân phối 11 trạng thái từ LFM3 với local KVShare. Khối chuyển đóng băng khi huấn luyện adapter, slot và đầu đọc LFM3 bằng loss trạng thái bước đầu và loss đáp án cuối.
+
+| Cấu hình | Validation | Test |
+| --- | ---: | ---: |
+| Trạng thái đầu đúng, cả hai lần chạy | 80/80 | 100/100 |
+| Lượt 1, đưa vector mềm trực tiếp vào khối chuyển | 7/80 | 6/100 |
+| Lượt 1, cùng checkpoint nhưng tắt loop | 10/80 | 5/100 |
+| Lượt 2, truyền xác suất qua từng phép chuyển | 9/80 | 8/100 |
+| Lượt 2, cùng checkpoint nhưng tắt loop | 9/80 | 8/100 |
+
+Hai lần đều dùng seed 42, 384 bài LFM3 train và 24 cập nhật. Lượt 2 áp dụng phép chuyển đã học cho từng trạng thái rời rạc, sau đó cộng theo xác suất của trạng thái đầu vào. Khi đổi trạng thái đúng thành giá trị kế tiếp modulo 11, đầu ra đối chứng đổi trên 180/180 bài. Đầu đọc ở lượt 2 chỉ dự đoán đúng trạng thái bước đầu trên 8/100 bài test, bằng nhánh tắt loop. Nút thắt quan sát được nằm ở việc LFM3 tạo trạng thái bước đầu. Kết quả chưa đo khả năng tự chọn phép toán, tự dừng hay giảm thinking. Các artifact nằm tại `runs/v7a-continue-seed42-01/` và `runs/v7a-continue-seed42-02/`.
+
+### Huấn luyện riêng phép tính đầu tiên
+
+`alrn/latent/v7a_atomic.py` chia 330 bộ (trạng thái, phép, toán hạng khác 0) thành 198 train, 66 validation và 66 test trước khi tạo câu hỏi. Train có hai mẫu diễn đạt, validation và test dùng mẫu thứ ba. Với seed 42, chạy 12 epoch và chọn epoch 3 theo validation. Backbone giữ đóng băng. Loss chỉ giám sát trạng thái sau một phép. Cả hai phép chấm bật/tắt loop dùng cùng checkpoint và slot.
+
+| Phép đo | Bật local KVShare | Tắt local KVShare |
+| --- | ---: | ---: |
+| Phép đầu, validation | 7/66 | 5/66 |
+| Phép đầu, test | 5/66 | 4/66 |
+| Đáp án chuỗi với phép đầu thuộc tập test | 1/22 | 0/22 |
+
+Chênh lệch bật/tắt trên test một phép là +1,52 điểm phần trăm (CI 95% [−4,55; +7,58]). Khối giải tiếp đạt 22/22 khi được cấp trạng thái bước đầu đúng. Chấm lại cùng checkpoint với hai mẫu câu đã dùng lúc train cho kết quả 7/66 và 6/66 trên các bộ test. Ngay trên 198 bộ train, checkpoint được chọn chỉ đúng 21 và 22 bài theo hai mẫu đó. Lỗi đổi mẫu câu chưa giải thích được kết quả thấp. Thiết lập hiện tại chưa học vững phép tính đầu tiên ngay trên dữ liệu đã gặp.
+
+Kết quả, checkpoint và log nằm trong `runs/v7a-atomic-seed42-01/`. Phép chẩn đoán mẫu câu dùng `runs/v7a-atomic-logs/template_probe.py`. Một probe riêng train lặp lại 11 bài cộng 3 với cùng mẫu câu và LR 0,001. Bật loop đạt 11/11 trên chính tập train sau 40 bước. Sau 80 bước, bật loop giữ 11/11 và tắt loop đạt 7/11. Kết quả này xác nhận đường cập nhật tham số có thể học tập nhỏ. Phép thử tiếp theo cần tách ngoại suy toán hạng khỏi đổi toán tử, rồi so cùng ngân sách với một đường chỉ có adapter không lặp. Chưa mở pha nén thinking.
 
 ### Kết quả chạy lại và thử nghiệm mới
 

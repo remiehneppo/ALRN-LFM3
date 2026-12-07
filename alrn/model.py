@@ -320,6 +320,10 @@ def wrap_layer(layer):
         else:
             loops = max(0, int(adapter.active_loops))
             min_k = loops
+        observe_base = getattr(adapter, "observe_base", None)
+        if observe_base is not None:
+            observe_base(state)
+        observe_step = getattr(adapter, "observe_step", None)
         for step_idx in range(loops):
             alpha = adapter.gate_alpha(step_idx)
             delta, beta = adapter.compute_step(state, step_idx)
@@ -339,6 +343,8 @@ def wrap_layer(layer):
                 candidate = mlp_branch(v)
             next_state = state + beta.to(state.dtype) * (candidate - state)
             state = next_state if min_k > step_idx else torch.where((step_idx < routed_k).unsqueeze(-1), next_state, state)
+            if observe_step is not None:
+                observe_step(step_idx, state)
         return state
 
     layer.forward = forward
