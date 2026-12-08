@@ -6,13 +6,15 @@ Architecture:
 - Runs T parallel recurrent refinement passes over K learnable slots (attending to frozen
   prompt K/V + bidirectional self-attention among the K slots, reusing the frozen layer's
   attention and SwiGLU MLP + a lightweight bottleneck recurrence adapter).
+- Supports:
+  * T=0 (static prefix memory), T=1 (single prompt-read pass), T>=2 (multi-pass recurrence).
+  * `reset_before_step` ablation (same compute/layer calls as T=2, resetting slots to init
+    before step 1 to test whether step 2 truly relies on step 1's output).
+  * `capture_slots` & `swap_slots` hooks keyed by `(layer_idx, step_idx)` for auxiliary
+    intermediate supervision during SFT and 3-answer counterfactual causal interventions.
 - Injects memory into completion tokens (from prompt position P-1 onward) via a zero-initialized
   per-head ReZero gated cross-attention readout:
       out = out_b0 + tanh(readout_gate) * CrossAttn(q_tok, K_mem, V_mem)
-- Guarantees:
-  1. Bit-exact b0 parity at step 0 (tanh(0) == 0).
-  2. Exact prefill+decode == full-sequence forward equivalence (essential for GRPO).
-  3. Zero recurrence during decode (T=0 fast path; only a tiny 1xK cross-attention).
 """
 
 from contextlib import contextmanager
@@ -31,18 +33,25 @@ from ..model import _apply_q_rope, _eager_attention, _repeat_kv
 V8_DEFAULT_LAYERS = [6, 10, 14, 18]
 
 
+def _bool_to_additive_mask(valid_mask: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Convert a boolean validity mask (True=attend, False=mask) to additive float mask."""
+    out = torch.zeros(valid_mask.shape, device=valid_mask.device, dtype=dtype)
+    return out.masked_fill(~valid_mask, torch.finfo(dtype).min)
+
+
 def _extract_prompt_mask(attention_mask, prompt_len, batch_size, device, dtype):
     """Return an additive (B, 1, 1, P) mask where valid prompt tokens are 0 and pads are -inf."""
     if attention_mask is None:
         return None
     if attention_mask.ndim == 4:
         # Row (prompt_len - 1) sees all valid prompt positions 0..prompt_len-1.
-        return attention_mask[:, :1, prompt_len - 1:prompt_len, :prompt_len].to(device=device, dtype=dtype)
+        sliced = attention_mask[:, :1, prompt_len - 1:prompt_len, :prompt_len].to(device=device)
+        if sliced.dtype == torch.bool:
+            return _bool_to_additive_mask(sliced, dtype)
+        return sliced.to(dtype=dtype)
     if attention_mask.ndim == 2:
         valid = attention_mask[:, :prompt_len].to(device=device, dtype=torch.bool)
-        mask = torch.zeros((batch_size, 1, 1, prompt_len), device=device, dtype=dtype)
-        mask = mask.masked_fill(~valid[:, None, None, :], torch.finfo(dtype).min)
-        return mask
+        return _bool_to_additive_mask(valid[:, None, None, :], dtype)
     return None
 
 
@@ -99,14 +108,36 @@ class LayerScratchpad(nn.Module):
         h = self.norm(x)
         return self.up(F.silu(self.down(h))).to(slots.dtype)
 
-    def refine_and_project(self, layer, k_prompt, v_prompt, prompt_mask, active_loops):
-        """Run `active_loops` parallel recurrent steps over K slots and project (K_mem, V_mem)."""
+    def refine_and_project(
+        self,
+        layer,
+        k_prompt,
+        v_prompt,
+        prompt_mask,
+        active_loops,
+        *,
+        layer_idx=None,
+        reset_before_step=None,
+        capture_box=None,
+        swap_box=None,
+    ):
+        """Run `active_loops` parallel recurrent steps over K slots and project (K_mem, V_mem).
+
+        Hooks (keyed by `(layer_idx, step_idx)`):
+        - `capture_box`: dict populated with slot tensor `(B, K, d)` right after `step_idx`
+          (kept with grad for auxiliary supervision during training, or detached by caller).
+        - `swap_box`: dict supplying replacement slot tensor `(B, K, d)` (or `(slot_slice, tensor)`)
+          applied right after `step_idx` before the next loop or final KV projection.
+        - `reset_before_step`: optional int (e.g., `1`). Before running `step_idx == reset_before_step`,
+          resets `slots` back to initial `slot_embeddings` for the equal-compute reset control.
+        """
         attn = layer.self_attn
         batch_size = k_prompt.shape[0]
         dtype = k_prompt.dtype
         device = k_prompt.device
 
-        slots = self.slot_embeddings.unsqueeze(0).expand(batch_size, -1, -1).to(device=device, dtype=dtype)
+        init_slots = self.slot_embeddings.unsqueeze(0).expand(batch_size, -1, -1).to(device=device, dtype=dtype)
+        slots = init_slots
         loops = max(0, int(active_loops))
 
         # Build slot attention mask over [prompt (P), slots (K)]: slots attend to valid prompt + all K slots.
@@ -116,6 +147,9 @@ class LayerScratchpad(nn.Module):
             slot_attn_mask = torch.cat([prompt_mask, slot_zeros], dim=-1)  # (B, 1, 1, P + K)
 
         for step_idx in range(loops):
+            if reset_before_step is not None and step_idx == int(reset_before_step):
+                slots = init_slots
+
             s_in = slots + self._slot_adapter(slots, step_idx)
             normed = layer.operator_norm(s_in)
             input_shape = normed.shape[:-1]
@@ -154,9 +188,34 @@ class LayerScratchpad(nn.Module):
                 beta = torch.tensor(0.5, device=device, dtype=dtype)
             slots = slots + beta * (cand - slots)
 
-        # Static control (loops == 0) still passes through a lightweight projection adapter if trained.
+            key = (layer_idx, step_idx)
+            if capture_box is not None and (key in capture_box or capture_box.get("__all__", False)):
+                capture_box[key] = slots
+            if swap_box is not None and key in swap_box:
+                replacement = swap_box[key]
+                if isinstance(replacement, tuple):
+                    slot_slice, donor = replacement
+                    patched = slots.clone()
+                    patched[:, slot_slice, :] = donor.to(device=device, dtype=dtype)
+                    slots = patched
+                else:
+                    slots = replacement.to(device=device, dtype=dtype)
+
+        # Static control (loops == 0) still passes through its adapter once.
         if loops == 0:
             slots = slots + self._slot_adapter(slots, 0)
+            key = (layer_idx, 0)
+            if capture_box is not None and (key in capture_box or capture_box.get("__all__", False)):
+                capture_box[key] = slots
+            if swap_box is not None and key in swap_box:
+                replacement = swap_box[key]
+                if isinstance(replacement, tuple):
+                    slot_slice, donor = replacement
+                    patched = slots.clone()
+                    patched[:, slot_slice, :] = donor.to(device=device, dtype=dtype)
+                    slots = patched
+                else:
+                    slots = replacement.to(device=device, dtype=dtype)
 
         normed_final = layer.operator_norm(slots)
         hidden_shape = (*normed_final.shape[:-1], -1, attn.head_dim)
@@ -201,17 +260,21 @@ def _wrap_v8_layer(layer, state_box):
             sliding_window=attn.sliding_window, **kwargs,
         )
 
-        # Determine whether we are in prefill, decode, or full-sequence forward.
         gate_scale = torch.tanh(scratchpad.readout_gate).to(out.dtype)
         active_loops = state_box["active_loops"]
+        hook_kwargs = dict(
+            layer_idx=attn.layer_idx,
+            reset_before_step=state_box["reset_before_step"],
+            capture_box=state_box["capture_box"],
+            swap_box=state_box["swap_box"],
+        )
 
         if past_key_values is not None:
             if past_len == 0:
                 # Prefill: refine K memory slots from prompt K/V and cache them for decode.
                 prompt_mask = _extract_prompt_mask(attention_mask, seq_len, batch_size, q.device, q.dtype)
-                k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops)
+                k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops, **hook_kwargs)
                 state_box["cache"][attn.layer_idx] = (k_mem, v_mem)
-                # Only the last prompt token (P - 1) reads memory to predict completion token 0.
                 mem_out = _cross_attend_memory(attn, q[:, :, -1:, :], k_mem, v_mem)
                 out = torch.cat([out[:, :-1, :, :], out[:, -1:, :, :] + gate_scale * mem_out], dim=1)
             else:
@@ -219,7 +282,6 @@ def _wrap_v8_layer(layer, state_box):
                 cached = state_box["cache"].get(attn.layer_idx)
                 if cached is not None:
                     k_mem, v_mem = cached
-                    # Handle beam/num_return_sequences expansion if batch grew after prefill.
                     if k_mem.shape[0] != batch_size and batch_size % k_mem.shape[0] == 0:
                         repeats = batch_size // k_mem.shape[0]
                         k_mem = k_mem.repeat_interleave(repeats, dim=0)
@@ -228,13 +290,12 @@ def _wrap_v8_layer(layer, state_box):
                     mem_out = _cross_attend_memory(attn, q, k_mem, v_mem)
                     out = out + gate_scale * mem_out
         else:
-            # Full-sequence forward (training / GRPO logprobs).
+            # Full-sequence forward (training / GRPO / SFT).
             prompt_lens = state_box["prompt_lens"]
             if prompt_lens is None:
-                # Default to treating the full sequence as prompt (last token reads memory).
                 prompt_len = seq_len
                 prompt_mask = _extract_prompt_mask(attention_mask, prompt_len, batch_size, q.device, q.dtype)
-                k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops)
+                k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q[:, :, -1:, :], k_mem, v_mem)
                 out = torch.cat([out[:, :-1, :, :], out[:, -1:, :, :] + gate_scale * mem_out], dim=1)
             elif isinstance(prompt_lens, int):
@@ -242,25 +303,33 @@ def _wrap_v8_layer(layer, state_box):
                 k_prompt = k[:, :, :prompt_len, :]
                 v_prompt = v[:, :, :prompt_len, :]
                 prompt_mask = _extract_prompt_mask(attention_mask, prompt_len, batch_size, q.device, q.dtype)
-                k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops)
+                k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q[:, :, prompt_len - 1:, :], k_mem, v_mem)
                 if prompt_len > 1:
                     out = torch.cat([out[:, :prompt_len - 1, :, :], out[:, prompt_len - 1:, :, :] + gate_scale * mem_out], dim=1)
                 else:
                     out = out + gate_scale * mem_out
             else:
-                # Per-example prompt_lens tensor of shape (B,).
                 plens = prompt_lens.to(device=q.device, dtype=torch.long)
                 max_p = int(plens.max().item())
                 k_prompt = k[:, :, :max_p, :]
                 v_prompt = v[:, :, :max_p, :]
                 pos = torch.arange(max_p, device=q.device)[None, :]
                 valid_prompt = pos < plens[:, None]
-                if attention_mask is not None and attention_mask.ndim == 2:
-                    valid_prompt = valid_prompt & attention_mask[:, :max_p].to(device=q.device, dtype=torch.bool)
-                prompt_mask = torch.zeros((batch_size, 1, 1, max_p), device=q.device, dtype=q.dtype)
-                prompt_mask = prompt_mask.masked_fill(~valid_prompt[:, None, None, :], torch.finfo(q.dtype).min)
-                k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops)
+                if attention_mask is not None:
+                    if attention_mask.ndim == 2:
+                        valid_prompt = valid_prompt & attention_mask[:, :max_p].to(device=q.device, dtype=torch.bool)
+                    elif attention_mask.ndim == 4:
+                        # Row (plens[b] - 1) marks valid prompt positions for each example b.
+                        row_idx = (plens - 1).clamp_min(0)
+                        b_idx = torch.arange(batch_size, device=q.device)
+                        am_row = attention_mask[b_idx, 0, row_idx, :max_p].to(device=q.device)
+                        if am_row.dtype == torch.bool:
+                            valid_prompt = valid_prompt & am_row
+                        else:
+                            valid_prompt = valid_prompt & (am_row >= -1.0)
+                prompt_mask = _bool_to_additive_mask(valid_prompt[:, None, None, :], q.dtype)
+                k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q, k_mem, v_mem)
                 seq_pos = torch.arange(seq_len, device=q.device)[None, :]
                 apply_mask = (seq_pos >= (plens[:, None] - 1)).to(out.dtype)[:, :, None, None]
@@ -280,7 +349,7 @@ def _wrap_v8_layer(layer, state_box):
     layer.forward = forward
 
 
-def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std=0.02):
+def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std=0.02, reset_before_step=None):
     """Freeze backbone and attach Recurrent KV-Memory Scratchpads to target full_attention layers."""
     target_layers = list(V8_DEFAULT_LAYERS if layers is None else layers)
     model.requires_grad_(False)
@@ -289,6 +358,9 @@ def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std
         "prompt_lens": None,
         "cache": {},
         "active_loops": int(num_loops),
+        "reset_before_step": reset_before_step,
+        "capture_box": None,
+        "swap_box": None,
         "layers": target_layers,
         "num_slots": int(num_slots),
         "num_loops": int(num_loops),
@@ -333,9 +405,14 @@ def set_v8_loops(model, loops):
         model._v8_state["active_loops"] = int(loops)
 
 
+def set_v8_reset_step(model, reset_before_step):
+    if hasattr(model, "_v8_state"):
+        model._v8_state["reset_before_step"] = reset_before_step
+
+
 @contextmanager
 def v8_prompt_context(model, prompt_lens):
-    """Set prompt boundary for full-sequence forward passes (training / GRPO logprobs)."""
+    """Set prompt boundary for full-sequence forward passes (training / GRPO / SFT)."""
     state_box = model._v8_state
     prev = state_box["prompt_lens"]
     state_box["prompt_lens"] = prompt_lens
@@ -343,6 +420,26 @@ def v8_prompt_context(model, prompt_lens):
         yield
     finally:
         state_box["prompt_lens"] = prev
+
+
+@contextmanager
+def v8_slot_hooks(model, *, capture_keys=None, capture_all=False, swap=None):
+    """Capture and/or swap slot states at `(layer_idx, step_idx)` during prefill/forward."""
+    state_box = model._v8_state
+    prev_cap = state_box["capture_box"]
+    prev_swap = state_box["swap_box"]
+    cap_box = None
+    if capture_all or capture_keys:
+        cap_box = {k: None for k in (capture_keys or ())}
+        if capture_all:
+            cap_box["__all__"] = True
+    state_box["capture_box"] = cap_box
+    state_box["swap_box"] = swap
+    try:
+        yield cap_box
+    finally:
+        state_box["capture_box"] = prev_cap
+        state_box["swap_box"] = prev_swap
 
 
 @contextmanager
@@ -399,6 +496,7 @@ def save_v8(model, path, metadata=None):
             "num_slots": state["num_slots"],
             "num_loops": state["num_loops"],
             "rank": state["rank"],
+            "reset_before_step": state["reset_before_step"],
         },
         "weights_sha256": file_hash(weights),
     }
