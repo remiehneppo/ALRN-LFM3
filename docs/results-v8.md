@@ -149,6 +149,7 @@ Trên tập **đủ điều kiện** (`qualified_both_correct` — model giải 
    - **Lưu ý trước khi bật rộng hơn toán:** WikiText PPL tăng `18.85 → 23.66` khi không dùng anchor (cần bật `bypass_v8` cho text thường), và chất lượng từng bước của lời giải thích mới kiểm bằng heuristic trên 20 bài (cần audit nội dung từng bước trước khi phát hành rộng).
 2. **Về cấu hình vòng lặp `T=2` trên backbone đóng băng:**
    - **Đủ cơ sở dừng cấu hình `T=2` hiện tại** cho triển khai (thấp hơn `T=0` ở SFT, sập ở seed 123 của GRPO, và chỉ `1/11` ca tái kết hợp ở phép tráo slot). Tuy nhiên, do `short_suffix` ở SFT còn viết lại `states[1]` ở đầu `Step 2`, nếu về sau tiếp tục nghiên cứu cơ chế loop cần loại bỏ giá trị trung gian khỏi target chữ rồi lặp lại phép tráo slot.
+3. **Kế hoạch tối ưu tiếp theo (`Phase v8b`):** Xem chi tiết tại [v8b-roadmap-plan.md](v8b-roadmap-plan.md).
 
 
 1. **Đóng nhánh "Recurrence `T=2` tính trạng thái trung gian trên backbone đóng băng":** Cả SFT + aux loss, can thiệp 3 đáp án, lẫn GRPO đều chứng minh lợi ích lớn đến từ **Attention-Only Gated KV-Memory (`~614K` params) + RLVR-First GRPO** giúp chuyển LFM3 sang chế độ suy luận cô đọng, không phải từ việc lặp 2 vòng truyền trạng thái trung gian.
