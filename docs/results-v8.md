@@ -33,7 +33,7 @@ Trên tập **đủ điều kiện** (`qualified_both_correct` — model giải 
 | `v8_t2_shuffled` (`n=10`) | `100.0%` | `100.0%` | `0.0%` | `0.0%` | `0.0%` `[0.0%, 0.0%]` |
 | `v8_t2` (`n=11`) | `100.0%` | `90.9%` | `9.1%` (`1/11`) | `0.0%` | `+9.1%` `[0.0%, +27.3%]` |
 
-**Kết luận Bước 1:** Dù đầu phụ đọc được trạng thái trung gian trên batch train (`aux_acc` đạt `50%`), **decoder gần như bỏ qua nội dung slot khi tráo (`orig_a = 91–100%`)**, và `v8_t0` (không đọc prompt, không lặp) thắng toàn bộ nhánh lặp. Giả thuyết *"vòng lặp `T=2` trên adapter 614K đóng băng truyền trạng thái trung gian cho decoder"* bị bác bỏ dứt khoát.
+**Kết luận Bước 1:** Dù đầu phụ đọc được trạng thái trung gian trên batch train (`aux_acc` đạt `50%`), **decoder gần như không thay đổi đáp án sang đích tái kết hợp khi tráo slot (`orig_a = 91–100%`)**, và `v8_t0` (không đọc prompt, không lặp) đạt accuracy cao nhất trong cấu hình SFT hiện tại. Lưu ý phương pháp luận quan trọng: `short_suffix` trong `v8_data.py` vẫn in lại giá trị trung gian `states[1]` ngay đầu `Step 2`, nên khi teacher forcing decoder vẫn có thể đọc giá trị này bằng chữ thay vì bắt buộc phải đọc từ slot. Vì vậy kết quả này đủ để dừng cấu hình SFT `T=2` hiện tại, nhưng nếu muốn kiểm lại giả thuyết recurrence trong tương lai cần ẩn `states[1]` khỏi target chữ trước khi lặp lại phép tráo slot.
 
 ---
 
@@ -127,19 +127,28 @@ Trên tập **đủ điều kiện** (`qualified_both_correct` — model giải 
 - **GSM8K (`200 × 3 = 600` rollouts):** `78.0% →` **`83.67%`** (`83.5 / 84.0 / 83.5%`, **`+5.67%`**, `CI [+0.83%, +10.50%]`, 3/3 seed dương); `med_tot`: `452.0 → 144.5` (`-68.0%`); `tokens/correct`: `690.7 → 225.9` (**3.06×**); `p50`: `6.33s → 2.12s` (**3.0× nhanh hơn**); `0/600` `invalid_thinking`.
 - **SVAMP (`200 × 3 = 600` rollouts):** `87.0% →` **`90.00%`** (`87.5 / 92.0 / 90.5%`, **`+3.00%`**, `CI [-0.67%, +7.17%]`, 3/3 seed dương); `med_tot`: `209.5 → 86.0` (`-58.9%`); `tokens/correct`: `375.5 → 129.1` (**2.91×**); `p50`: `2.85s → 1.24s` (**2.3× nhanh hơn**); `0/600` `invalid_thinking`.
 
+### 5.3 Đối chiếu mở rộng ở `cap = 1.024 / 2.048 / 4.096` (Tách bạch hiệu ứng trần token)
+
+- **Nguồn số liệu:** [runs/v8-longcap-4096/report.json](../runs/v8-longcap-4096/report.json) (chạy lại chính xác `61` bài chạm trần của `b0` và `3` lượt chạm trần của `v8-static` ở `cap = 4.096` với greedy decoding, không train lại).
+- `b0` hồi phục **`36/61`** bài ở `cap = 2.048` (còn `18` chạm cap) và **`44/61`** bài ở `cap = 4.096` (còn `7` chạm cap). `v8-static` hết sạch chạm cap (`0/1.200`) từ `cap = 2.048`.
+
+| Mức `cap` | `b0` Acc (`cap` / `tok/ok` / `p95`) | `v8-static` 3-seed Acc (`cap` / `tok/ok` / `p95`) | Chênh lệch `static - b0` (CI 95%) | Bản chất lợi ích |
+| ---: | :--- | :--- | :--- | :--- |
+| **`1.024`** | `82.50%` (`61` / `524.5` / `14.41s`) | **`86.83%`** (`3` / **`175.7`** / **`5.97s`**) | **`+4.33%`** `[+1.25%, +7.50%]` | Thắng cả accuracy, token (`3.0×`) và `p95` (`2.4×`) |
+| **`2.048`** | `91.50%` (`18` / `574.8` / `28.19s`) | `86.83%` (`0` / **`176.8`** / **`5.97s`**) | `-4.67%` `[-6.92%, -2.42%]` | Đổi `-4.67%` trần acc lấy **`3.25×` rẻ token** & **`4.7×` nhanh `p95`** |
+| **`4.096`** | `93.50%` (`7` / `619.3` / `28.20s`) | `86.83%` (`0` / **`176.8`** / **`5.97s`**) | `-6.67%` `[-9.00%, -4.42%]` | Đổi `-6.67%` trần acc lấy **`3.50×` rẻ token** & **`4.7×` nhanh `p95`** |
+
 ---
 
 ## 6. Kết luận Tổng thể & Quyết định Cuối cùng (Chốt toàn bộ lộ trình `v8`)
 
 1. **Về ứng viên triển khai (`v8-static`: Attention-Only Gated KV-Memory `K=8, T=0`, `598K` tham số = `0.035%` backbone, train 22 phút GRPO):**
-   - **ĐẠT VƯỢT MỌI TIÊU CHÍ MỤC 8 TRÊN CẢ 3 SEEDS (`3/3`):**
-     - **Chất lượng vượt `b0` có ý nghĩa thống kê cả trên bài chưa từng gặp:** `+54.33%` Holdout OOD+BBH và **`+4.33%` (`CI [+1.25%, +7.50%]`) Zero-Shot Math 400** (riêng GSM8K `+5.67%`, `CI [+0.83%, +10.50%]`).
-     - **Tiết kiệm token vượt xa ngưỡng `-20%`:** giảm **`-64.0%` đến `-78.9%`** tổng completion tokens, giảm `tokens/correct` **3×**.
-     - **Tăng tốc thực tế vượt xa ngưỡng `-10%`:** giảm `p50` **`-62.8%` đến `-77.6%`** (`2.7×–4.5×` nhanh hơn) và `p95` **`-58.6%`**.
-     - **Độ tin cậy tuyệt đối:** **`0 / 1.500` lỗi `invalid_thinking`**, giữ `100%` lời giải chi tiết khi người dùng yêu cầu giải thích (Bước 3c), và tắt tức thì bằng `bypass_v8` cho text thường (`ratio = 1.000`).
-     - **Ổn định hơn hẳn cả `LoRA (622K)` lẫn `v8-recurrent (T=2)`** dưới phạt độ dài GRPO.
-2. **Về giả thuyết khoa học "Latent Loop `T=2` trên backbone đóng băng":**
-   - Được kiểm chứng chặt chẽ và **bác bỏ dứt khoát** qua cả 3 góc độ độc lập: SFT có giám sát trung gian (`v8_t0 = 53.9% > v8_t2 = 32.0%`), can thiệp phản thực 3 đáp án (`orig_a = 91–100%`), và xác nhận GRPO 3 seeds (`v8-static` 3/3 ổn định vs `v8-recurrent` sập ở seed 123).
+   - **Ứng viên triển khai tốt nhất cho chế độ thinking có ngân sách gọn (`cap = 1.024`):**
+     - Ở `cap = 1.024`, vượt `b0` trên cả 3 seeds (`3/3`): `+54.33%` Holdout OOD+BBH và **`+4.33%` (`CI [+1.25%, +7.50%]`)** Zero-Shot Math 400 (riêng GSM8K `+5.67%`).
+     - Khi so với `b0` ở `cap` dài (`2.048 / 4.096`), `v8-static` **không nâng trần accuracy tối đa của `b0` (`91.5% / 93.5%`)**, nhưng tạo điểm Pareto nén cực mạnh: cắt **`3.0×–3.5×` token/bài đúng**, giảm **`p50` `2.7×`** và **`p95` `2.4×–4.7×`**, với **`0 / 1.500` lỗi `invalid_thinking`**, ổn định vượt trội cả `LoRA (622K)` lẫn `v8-recurrent (T=2)`.
+   - **Lưu ý trước khi bật rộng hơn toán:** WikiText PPL tăng `18.85 → 23.66` khi không dùng anchor (cần bật `bypass_v8` cho text thường), và chất lượng từng bước của lời giải thích mới kiểm bằng heuristic trên 20 bài (cần audit nội dung từng bước trước khi phát hành rộng).
+2. **Về cấu hình vòng lặp `T=2` trên backbone đóng băng:**
+   - **Đủ cơ sở dừng cấu hình `T=2` hiện tại** cho triển khai (thấp hơn `T=0` ở SFT, sập ở seed 123 của GRPO, và chỉ `1/11` ca tái kết hợp ở phép tráo slot). Tuy nhiên, do `short_suffix` ở SFT còn viết lại `states[1]` ở đầu `Step 2`, nếu về sau tiếp tục nghiên cứu cơ chế loop cần loại bỏ giá trị trung gian khỏi target chữ rồi lặp lại phép tráo slot.
 
 
 1. **Đóng nhánh "Recurrence `T=2` tính trạng thái trung gian trên backbone đóng băng":** Cả SFT + aux loss, can thiệp 3 đáp án, lẫn GRPO đều chứng minh lợi ích lớn đến từ **Attention-Only Gated KV-Memory (`~614K` params) + RLVR-First GRPO** giúp chuyển LFM3 sang chế độ suy luận cô đọng, không phải từ việc lặp 2 vòng truyền trạng thái trung gian.
