@@ -39,6 +39,20 @@ def _bool_to_additive_mask(valid_mask: torch.Tensor, dtype: torch.dtype) -> torc
     return out.masked_fill(~valid_mask, torch.finfo(dtype).min)
 
 
+def _extract_prompt_valid_mask(attention_mask, prompt_len, batch_size, device):
+    """Return a boolean (B, P) mask where valid prompt tokens are True and pads are False, or None."""
+    if attention_mask is None:
+        return None
+    if attention_mask.ndim == 4:
+        sliced = attention_mask[:, 0, prompt_len - 1, :prompt_len].to(device=device)
+        if sliced.dtype == torch.bool:
+            return sliced
+        return sliced >= -1.0
+    if attention_mask.ndim == 2:
+        return attention_mask[:, :prompt_len].to(device=device, dtype=torch.bool)
+    return None
+
+
 def _extract_prompt_mask(attention_mask, prompt_len, batch_size, device, dtype):
     """Return an additive (B, 1, 1, P) mask where valid prompt tokens are 0 and pads are -inf."""
     if attention_mask is None:
@@ -71,7 +85,7 @@ def _cross_attend_memory(attn, query_states, k_mem, v_mem):
 class LayerScratchpad(nn.Module):
     """Per-layer parallel K-slot recurrent KV-memory module."""
 
-    def __init__(self, layer, *, num_slots=8, num_loops=2, rank=32, init_std=0.02):
+    def __init__(self, layer, *, num_slots=8, num_loops=2, rank=32, init_std=0.02, adaptive_gate=False):
         super().__init__()
         if num_slots < 1:
             raise ValueError(f"num_slots must be >= 1, got {num_slots}")
@@ -82,6 +96,7 @@ class LayerScratchpad(nn.Module):
         self.num_slots = int(num_slots)
         self.num_loops = int(num_loops)
         self.rank = int(rank)
+        self.adaptive_gate = bool(adaptive_gate)
 
         # Learnable K slots (FP32 master weights, cast to residual dtype at forward).
         self.slot_embeddings = nn.Parameter(torch.randn(self.num_slots, width, dtype=torch.float32) * init_std)
@@ -99,6 +114,29 @@ class LayerScratchpad(nn.Module):
 
         # Per-head ReZero gate initialized to 0 -> exact b0 parity at step 0.
         self.readout_gate = nn.Parameter(torch.zeros(1, 1, num_heads, 1, dtype=torch.float32))
+
+        if self.adaptive_gate:
+            self.prompt_gate_proj = nn.Linear(width, num_heads, bias=True)
+            nn.init.zeros_(self.prompt_gate_proj.weight)
+            nn.init.zeros_(self.prompt_gate_proj.bias)
+        else:
+            self.prompt_gate_proj = None
+
+    def compute_adaptive_scale(self, prompt_hidden, valid_prompt_mask=None):
+        """Compute prompt-conditioned per-head multiplier in (0, 2) from mean-pooled valid prompt states.
+
+        Returns tensor of shape (B, 1, H, 1) or None when adaptive_gate is disabled.
+        """
+        if not self.adaptive_gate or self.prompt_gate_proj is None:
+            return None
+        h = prompt_hidden.float()
+        if valid_prompt_mask is not None:
+            m = valid_prompt_mask.to(device=h.device, dtype=torch.float32).unsqueeze(-1)
+            pooled = (h * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)
+        else:
+            pooled = h.mean(dim=1)
+        alpha = 2.0 * torch.sigmoid(self.prompt_gate_proj(pooled.to(self.prompt_gate_proj.weight.dtype)))
+        return alpha[:, None, :, None]
 
     def _slot_adapter(self, slots, step_idx):
         x = slots.float()
@@ -260,7 +298,7 @@ def _wrap_v8_layer(layer, state_box):
             sliding_window=attn.sliding_window, **kwargs,
         )
 
-        gate_scale = torch.tanh(scratchpad.readout_gate).to(out.dtype)
+        base_gate = float(state_box.get("gate_scale", 1.0)) * torch.tanh(scratchpad.readout_gate).to(out.dtype)
         active_loops = state_box["active_loops"]
         hook_kwargs = dict(
             layer_idx=attn.layer_idx,
@@ -273,20 +311,26 @@ def _wrap_v8_layer(layer, state_box):
             if past_len == 0:
                 # Prefill: refine K memory slots from prompt K/V and cache them for decode.
                 prompt_mask = _extract_prompt_mask(attention_mask, seq_len, batch_size, q.device, q.dtype)
+                valid_mask = _extract_prompt_valid_mask(attention_mask, seq_len, batch_size, q.device)
+                alpha = scratchpad.compute_adaptive_scale(hidden_states, valid_mask)
                 k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops, **hook_kwargs)
-                state_box["cache"][attn.layer_idx] = (k_mem, v_mem)
+                state_box["cache"][attn.layer_idx] = (k_mem, v_mem, alpha)
+                gate_scale = base_gate * alpha.to(out.dtype) if alpha is not None else base_gate
                 mem_out = _cross_attend_memory(attn, q[:, :, -1:, :], k_mem, v_mem)
                 out = torch.cat([out[:, :-1, :, :], out[:, -1:, :, :] + gate_scale * mem_out], dim=1)
             else:
-                # Decode (T=0 fast path): reuse cached (K_mem, V_mem), zero recurrence.
+                # Decode (T=0 fast path): reuse cached (K_mem, V_mem, alpha), zero recurrence.
                 cached = state_box["cache"].get(attn.layer_idx)
                 if cached is not None:
-                    k_mem, v_mem = cached
+                    k_mem, v_mem, alpha = cached
                     if k_mem.shape[0] != batch_size and batch_size % k_mem.shape[0] == 0:
                         repeats = batch_size // k_mem.shape[0]
                         k_mem = k_mem.repeat_interleave(repeats, dim=0)
                         v_mem = v_mem.repeat_interleave(repeats, dim=0)
-                        state_box["cache"][attn.layer_idx] = (k_mem, v_mem)
+                        if alpha is not None:
+                            alpha = alpha.repeat_interleave(repeats, dim=0)
+                        state_box["cache"][attn.layer_idx] = (k_mem, v_mem, alpha)
+                    gate_scale = base_gate * alpha.to(out.dtype) if alpha is not None else base_gate
                     mem_out = _cross_attend_memory(attn, q, k_mem, v_mem)
                     out = out + gate_scale * mem_out
         else:
@@ -295,6 +339,9 @@ def _wrap_v8_layer(layer, state_box):
             if prompt_lens is None:
                 prompt_len = seq_len
                 prompt_mask = _extract_prompt_mask(attention_mask, prompt_len, batch_size, q.device, q.dtype)
+                valid_mask = _extract_prompt_valid_mask(attention_mask, prompt_len, batch_size, q.device)
+                alpha = scratchpad.compute_adaptive_scale(hidden_states, valid_mask)
+                gate_scale = base_gate * alpha.to(out.dtype) if alpha is not None else base_gate
                 k_mem, v_mem = scratchpad.refine_and_project(layer, k, v, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q[:, :, -1:, :], k_mem, v_mem)
                 out = torch.cat([out[:, :-1, :, :], out[:, -1:, :, :] + gate_scale * mem_out], dim=1)
@@ -303,6 +350,9 @@ def _wrap_v8_layer(layer, state_box):
                 k_prompt = k[:, :, :prompt_len, :]
                 v_prompt = v[:, :, :prompt_len, :]
                 prompt_mask = _extract_prompt_mask(attention_mask, prompt_len, batch_size, q.device, q.dtype)
+                valid_mask = _extract_prompt_valid_mask(attention_mask, prompt_len, batch_size, q.device)
+                alpha = scratchpad.compute_adaptive_scale(hidden_states[:, :prompt_len, :], valid_mask)
+                gate_scale = base_gate * alpha.to(out.dtype) if alpha is not None else base_gate
                 k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q[:, :, prompt_len - 1:, :], k_mem, v_mem)
                 if prompt_len > 1:
@@ -328,6 +378,8 @@ def _wrap_v8_layer(layer, state_box):
                             valid_prompt = valid_prompt & am_row
                         else:
                             valid_prompt = valid_prompt & (am_row >= -1.0)
+                alpha = scratchpad.compute_adaptive_scale(hidden_states[:, :max_p, :], valid_prompt)
+                gate_scale = base_gate * alpha.to(out.dtype) if alpha is not None else base_gate
                 prompt_mask = _bool_to_additive_mask(valid_prompt[:, None, None, :], q.dtype)
                 k_mem, v_mem = scratchpad.refine_and_project(layer, k_prompt, v_prompt, prompt_mask, active_loops, **hook_kwargs)
                 mem_out = _cross_attend_memory(attn, q, k_mem, v_mem)
@@ -349,12 +401,23 @@ def _wrap_v8_layer(layer, state_box):
     layer.forward = forward
 
 
-def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std=0.02, reset_before_step=None):
+def attach_v8(
+    model,
+    *,
+    layers=None,
+    num_slots=8,
+    num_loops=2,
+    rank=32,
+    init_std=0.02,
+    reset_before_step=None,
+    adaptive_gate=False,
+):
     """Freeze backbone and attach Recurrent KV-Memory Scratchpads to target full_attention layers."""
     target_layers = list(V8_DEFAULT_LAYERS if layers is None else layers)
     model.requires_grad_(False)
     state_box = {
         "enabled": True,
+        "gate_scale": 1.0,
         "prompt_lens": None,
         "cache": {},
         "active_loops": int(num_loops),
@@ -365,6 +428,7 @@ def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std
         "num_slots": int(num_slots),
         "num_loops": int(num_loops),
         "rank": int(rank),
+        "adaptive_gate": bool(adaptive_gate),
     }
     model._v8_state = state_box
     for idx in target_layers:
@@ -375,7 +439,12 @@ def attach_v8(model, *, layers=None, num_slots=8, num_loops=2, rank=32, init_std
             raise ValueError(f"v8 scratchpad should target full_attention layers, got sliding layer {idx}")
         device = layer.ffn_norm.weight.device
         layer.v8_scratchpad = LayerScratchpad(
-            layer, num_slots=num_slots, num_loops=num_loops, rank=rank, init_std=init_std,
+            layer,
+            num_slots=num_slots,
+            num_loops=num_loops,
+            rank=rank,
+            init_std=init_std,
+            adaptive_gate=adaptive_gate,
         ).to(device)
         _wrap_v8_layer(layer, state_box)
     return model
@@ -408,6 +477,11 @@ def set_v8_loops(model, loops):
 def set_v8_reset_step(model, reset_before_step):
     if hasattr(model, "_v8_state"):
         model._v8_state["reset_before_step"] = reset_before_step
+
+
+def set_v8_gate_scale(model, scale: float):
+    if hasattr(model, "_v8_state"):
+        model._v8_state["gate_scale"] = float(scale)
 
 
 @contextmanager
@@ -477,6 +551,9 @@ def v8_gate_stats(model):
         }
         if sp.step_beta is not None:
             entry["step_beta"] = [float(torch.sigmoid(b).item()) for b in sp.step_beta.detach().float()]
+        if sp.prompt_gate_proj is not None:
+            entry["prompt_gate_weight_norm"] = float(sp.prompt_gate_proj.weight.detach().float().norm().item())
+            entry["prompt_gate_bias_abs_mean"] = float(sp.prompt_gate_proj.bias.detach().float().abs().mean().item())
         stats[str(idx)] = entry
     return stats
 
@@ -497,6 +574,7 @@ def save_v8(model, path, metadata=None):
             "num_loops": state["num_loops"],
             "rank": state["rank"],
             "reset_before_step": state["reset_before_step"],
+            "adaptive_gate": state.get("adaptive_gate", False),
         },
         "weights_sha256": file_hash(weights),
     }

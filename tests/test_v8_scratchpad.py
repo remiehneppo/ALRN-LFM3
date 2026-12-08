@@ -15,6 +15,7 @@ from alrn.latent.v8_scratchpad import (
     detach_v8,
     load_v8,
     save_v8,
+    set_v8_gate_scale,
     set_v8_loops,
     set_v8_reset_step,
     v8_gate_stats,
@@ -302,6 +303,145 @@ class TestV8ScratchpadCUDA(unittest.TestCase):
             stats = v8_gate_stats(self.model)
             self.assertEqual(len(stats), len(V8_DEFAULT_LAYERS))
             self.assertGreater(stats[str(V8_DEFAULT_LAYERS[0])]["readout_gate_abs_mean"], 0.2)
+
+    def test_gate_scale_zero_matches_b0_and_scales_output(self):
+        attach_v8(self.model, layers=V8_DEFAULT_LAYERS, num_slots=8, num_loops=0, rank=32)
+        self._activate_random_gates(42)
+        prompt_ids, comp_ids = self._encode("What is 17 * 23? After thinking, give only the final answer.")
+        full_ids = torch.cat([prompt_ids, comp_ids], dim=1)
+        prompt_len = prompt_ids.shape[1]
+
+        with torch.no_grad():
+            with bypass_v8(self.model):
+                b0_logits = self.model(input_ids=full_ids, use_cache=False).logits
+            set_v8_gate_scale(self.model, 0.0)
+            with v8_prompt_context(self.model, prompt_len):
+                zero_logits = self.model(input_ids=full_ids, use_cache=False).logits
+            set_v8_gate_scale(self.model, 0.5)
+            with v8_prompt_context(self.model, prompt_len):
+                half_logits = self.model(input_ids=full_ids, use_cache=False).logits
+            set_v8_gate_scale(self.model, 1.0)
+            with v8_prompt_context(self.model, prompt_len):
+                full_logits = self.model(input_ids=full_ids, use_cache=False).logits
+
+        self.assertLessEqual(float((zero_logits - b0_logits).abs().max().item()), 0.25)
+        self.assertTrue(torch.equal(zero_logits.argmax(dim=-1), b0_logits.argmax(dim=-1)))
+        self.assertGreater(float((half_logits - b0_logits).abs().max().item()), 0.2)
+        self.assertGreater(float((full_logits - half_logits).abs().max().item()), 0.2)
+
+    def test_adaptive_gate_parity_padding_no_leakage_and_grad(self):
+        torch.manual_seed(42)
+        attach_v8(self.model, layers=V8_DEFAULT_LAYERS, num_slots=8, num_loops=0, rank=32, adaptive_gate=True)
+
+        prompt_ids, comp_ids = self._encode("What is 17 * 23? After thinking, give only the final answer.")
+        full_ids = torch.cat([prompt_ids, comp_ids], dim=1)
+        prompt_len = prompt_ids.shape[1]
+        comp_len = comp_ids.shape[1]
+
+        # 1. Step-0 exact b0 parity with adaptive_gate=True.
+        with torch.no_grad():
+            with bypass_v8(self.model):
+                b0_logits = self.model(input_ids=full_ids, use_cache=False).logits
+            with v8_prompt_context(self.model, prompt_len):
+                v8_step0 = self.model(input_ids=full_ids, use_cache=False).logits
+        self.assertLessEqual(float((v8_step0 - b0_logits).abs().max().item()), 0.25)
+        self.assertTrue(torch.equal(v8_step0.argmax(dim=-1), b0_logits.argmax(dim=-1)))
+
+        # Activate readout_gate and prompt_gate_proj with non-zero weights.
+        self._activate_random_gates(99)
+        with torch.no_grad():
+            for idx in V8_DEFAULT_LAYERS:
+                sp = self.model.model.layers[idx].v8_scratchpad
+                sp.prompt_gate_proj.weight.normal_(0.0, 0.05)
+                sp.prompt_gate_proj.bias.uniform_(-0.3, 0.3)
+
+        # 2. Prefill + decode matches full-sequence forward.
+        with torch.no_grad():
+            with v8_prompt_context(self.model, prompt_len):
+                ref_logits = self.model(input_ids=full_ids, use_cache=False).logits[:, prompt_len - 1:, :]
+            clear_v8_cache(self.model)
+            po = self.model(input_ids=prompt_ids, use_cache=True)
+            pkv = po.past_key_values
+            steps = [po.logits[:, -1:, :]]
+            for s in range(comp_len):
+                dec = self.model(input_ids=comp_ids[:, s:s + 1], past_key_values=pkv, use_cache=True)
+                pkv = dec.past_key_values
+                steps.append(dec.logits)
+            gen_logits = torch.cat(steps, dim=1)
+        self.assertTrue(torch.equal(gen_logits.argmax(dim=-1), ref_logits.argmax(dim=-1)))
+
+        # 3. Anti-future-leakage: different completion must not affect prompt-boundary logit.
+        _, comp_alt = self._encode("What is 17 * 23? After thinking, give only the final answer.", " Totally different 999!")
+        with torch.no_grad():
+            with v8_prompt_context(self.model, prompt_len):
+                alt_first = self.model(input_ids=torch.cat([prompt_ids, comp_alt], dim=1), use_cache=False).logits[:, prompt_len - 1, :]
+        self.assertTrue(torch.equal(alt_first.argmax(dim=-1), ref_logits[:, 0, :].argmax(dim=-1)))
+
+        # 4. Left-padded and right-padded batches match single-example forwards.
+        p1, c1 = self._encode("Short prompt: 2 + 2?", " 4")
+        p2, c2 = self._encode("Much longer prompt with extra words: follow A->B, B->C, C->D starting at A.", " D")
+        pad_id = self.tokenizer.pad_token_id if self.tokenizer.pad_token_id is not None else self.tokenizer.eos_token_id
+        max_p = max(p1.shape[1], p2.shape[1])
+        pad_len = max_p - p1.shape[1]
+        p1_left = torch.cat([torch.full((1, pad_len), pad_id, dtype=torch.long, device="cuda"), p1], dim=1)
+        batch_p = torch.cat([p1_left, p2], dim=0)
+        mask_left = torch.ones_like(batch_p)
+        mask_left[0, :pad_len] = 0
+        with torch.no_grad():
+            s1_out = self.model(input_ids=p1, use_cache=False).logits[:, -1, :]
+            s2_out = self.model(input_ids=p2, use_cache=False).logits[:, -1, :]
+            b_out = self.model(input_ids=batch_p, attention_mask=mask_left, use_cache=False).logits[:, -1, :]
+        self.assertTrue(torch.equal(b_out[0].argmax(-1), s1_out[0].argmax(-1)))
+        self.assertTrue(torch.equal(b_out[1].argmax(-1), s2_out[0].argmax(-1)))
+
+        s1 = torch.cat([p1, c1], dim=1)
+        s2 = torch.cat([p2, c2], dim=1)
+        max_s = max(s1.shape[1], s2.shape[1])
+        s1_r = torch.cat([s1, torch.full((1, max_s - s1.shape[1]), pad_id, dtype=torch.long, device="cuda")], dim=1)
+        s2_r = torch.cat([s2, torch.full((1, max_s - s2.shape[1]), pad_id, dtype=torch.long, device="cuda")], dim=1)
+        batch_s = torch.cat([s1_r, s2_r], dim=0)
+        mask_right = torch.zeros_like(batch_s)
+        mask_right[0, :s1.shape[1]] = 1
+        mask_right[1, :s2.shape[1]] = 1
+        plens = torch.tensor([p1.shape[1], p2.shape[1]], dtype=torch.long, device="cuda")
+        with torch.no_grad():
+            with v8_prompt_context(self.model, p1.shape[1]):
+                ref_1 = self.model(input_ids=s1, use_cache=False).logits[0, p1.shape[1] - 1:s1.shape[1] - 1]
+            with v8_prompt_context(self.model, p2.shape[1]):
+                ref_2 = self.model(input_ids=s2, use_cache=False).logits[0, p2.shape[1] - 1:s2.shape[1] - 1]
+            with v8_prompt_context(self.model, plens):
+                batched_s = self.model(input_ids=batch_s, attention_mask=mask_right, use_cache=False).logits
+        self.assertTrue(torch.equal(batched_s[0, p1.shape[1] - 1:s1.shape[1] - 1].argmax(-1), ref_1.argmax(-1)))
+        self.assertTrue(torch.equal(batched_s[1, p2.shape[1] - 1:s2.shape[1] - 1].argmax(-1), ref_2.argmax(-1)))
+
+        # 5. Gradient flow into prompt_gate_proj.weight and bias.
+        self.model.zero_grad(set_to_none=True)
+        with v8_prompt_context(self.model, prompt_len):
+            logits = self.model(input_ids=full_ids, use_cache=False).logits
+        shift_logits = logits[:, prompt_len - 1:-1, :].float()
+        shift_labels = full_ids[:, prompt_len:]
+        loss = torch.nn.functional.cross_entropy(
+            shift_logits.reshape(-1, shift_logits.shape[-1]), shift_labels.reshape(-1)
+        )
+        loss.backward()
+        for idx in V8_DEFAULT_LAYERS:
+            sp = self.model.model.layers[idx].v8_scratchpad
+            self.assertIsNotNone(sp.prompt_gate_proj.weight.grad)
+            self.assertIsNotNone(sp.prompt_gate_proj.bias.grad)
+            self.assertGreater(float(sp.prompt_gate_proj.weight.grad.abs().max().item()), 0.0)
+            self.assertGreater(float(sp.prompt_gate_proj.bias.grad.abs().max().item()), 0.0)
+
+        # 6. Save/load round-trip with adaptive_gate=True.
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ckpt"
+            manifest = save_v8(self.model, ckpt, {"tag": "adaptive-test"})
+            self.assertTrue(manifest["v8"]["adaptive_gate"])
+            for param in v8_parameters(self.model).values():
+                with torch.no_grad():
+                    param.zero_()
+            load_v8(self.model, ckpt)
+            stats = v8_gate_stats(self.model)
+            self.assertGreater(stats[str(V8_DEFAULT_LAYERS[0])]["prompt_gate_weight_norm"], 0.0)
 
 
 if __name__ == "__main__":

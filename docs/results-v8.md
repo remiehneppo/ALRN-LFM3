@@ -151,6 +151,69 @@ Trên tập **đủ điều kiện** (`qualified_both_correct` — model giải 
    - **Đủ cơ sở dừng cấu hình `T=2` hiện tại** cho triển khai (thấp hơn `T=0` ở SFT, sập ở seed 123 của GRPO, và chỉ `1/11` ca tái kết hợp ở phép tráo slot). Tuy nhiên, do `short_suffix` ở SFT còn viết lại `states[1]` ở đầu `Step 2`, nếu về sau tiếp tục nghiên cứu cơ chế loop cần loại bỏ giá trị trung gian khỏi target chữ rồi lặp lại phép tráo slot.
 3. **Kế hoạch tối ưu tiếp theo (`Phase v8b`):** Xem chi tiết tại [v8b-roadmap-plan.md](v8b-roadmap-plan.md).
 
+---
+
+## 10. Kết quả Phase `v8b` (`v8b-0` → `v8b-3`) — Tối ưu Độ chính xác & Kiểm định Cổng Go/No-Go
+
+Toàn bộ 4 giai đoạn của [v8b-roadmap-plan.md](v8b-roadmap-plan.md) đã được triển khai và kiểm thử (`22/22` unit tests CPU + CUDA pass trên `tests/test_v8_data.py`, `tests/test_v8_scratchpad.py`, `tests/test_v8b.py`).
+
+### 10.1 Chọn ứng viên trên `grpo_validation.jsonl` (128 bài GSM8K dev)
+
+| Giai đoạn / Cấu hình | Acc@1024 | Acc@2048 | Tok/OK@2k | Rẻ token | p95@2k | Nhanh p95 | Cap 1k / 2k | WT_NLL ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `b0` (baseline) | 85.16% | 92.19% | 552.2 | 1.00× | 21.35s | 1.00× | 17 / 4 | 1.0000 |
+| `v8b-0`: `v8-static` @ `alpha=1.00` | 89.06% | 89.84% | 167.8 | 3.29× | 4.65s | 4.59× | 1 / 0 | 1.073 |
+| `v8b-0`: `v8-static` @ `alpha=0.85` | 89.84% | 90.62% | 212.7 | 2.60× | 8.03s | 2.66× | 1 / 0 | — |
+| **`v8b-0`: `v8-static` @ `alpha=0.70` (Thắng dev)** | **92.97%** | **93.75%** | **216.4** | **2.55×** | **8.53s** | **2.50×** | **1 / 0** | **1.0391** |
+| `v8b-0`: `v8-static` @ `alpha=0.50` | 91.41% | 93.75% | 265.7 | 2.08× | 11.43s | 1.87× | 4 / 0 | — |
+| `v8b-1`: `v8b-static` (`224g` + Wiki KL) @ `alpha=1.00` | 88.28% | 88.28% | 119.2 | 4.63× | 3.63s | 5.88× | 0 / 0 | **1.0103** |
+| `v8b-1`: `v8b-static` (`224g` + Wiki KL) @ `alpha=0.50` | 92.19% | 92.19% | 196.0 | 2.82× | 6.26s | 3.41× | 0 / 0 | **≤ 1.0103** |
+| `v8b-2`: `v8b-adaptive` (`+32K/layer`) @ `alpha=1.00` | 87.50% | 87.50% | 98.6 | 5.60× | 2.46s | 8.68× | 0 / 0 | **1.0038** |
+
+**Phát hiện kỹ thuật cốt lõi:**
+- **Zero-train `gate_scale` ($\alpha = 0.70$)** trên checkpoint `v8-static` có sẵn lập tức hồi phục `+3.91%` trên dev (`89.84% → 93.75%`), vượt cả `b0@2048 (92.19%)`, giữ `100%` strict zero-shot trên toàn bộ GSM8K & SVAMP và không tốn công train lại.
+- **WikiText Anchor KL (`--wiki-anchor-weight 0.05` mỗi 4 updates)** triệt tiêu gần như hoàn toàn độ trôi ngôn ngữ: `WT_NLL ratio = 1.0103` (`v8b-1`) và `1.0038` (`v8b-2`).
+- Trên `v8b-1` và `v8b-2` ở `alpha=1.0`, chuẩn hóa `(r - mean) / std` trong GRPO biến mọi nhóm `4/4` thành một bước nén có biên độ `std=1.0` (`74–92` updates `4/4`), đẩy độ dài xuống rất sâu (`63–71` tok, `4.6×–5.6×` rẻ token); hạ `alpha=0.50` trên `v8b-1` phục hồi ngay lên `92.19%` với `0` cap hits và `2.82×` rẻ token.
+
+### 10.2 Xác nhận 3 Seeds (`42, 123, 2026`) cho ứng viên thắng `v8-static @ alpha=0.70` (`v8b-3`)
+
+Nguồn dữ liệu: `runs/v8b-3-confirm-a070/report.json`.
+
+| Tập đánh giá & Cap | `b0` Acc | `v8-static @ 1.0` | **`v8-static @ 0.70`** | Δ vs `b0` (95% CI) | Tok/OK (`v8@0.70` vs `b0`) | p95 (`v8@0.70` vs `b0`) | Cap / Inv |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Holdout 100** (`cap=1024`) | 30.00% | 87.33% | **88.33%** | **+58.33%** `[+48.0%, +68.7%]` | `390.3` vs `2831.7` (**7.26×**) | `11.34s` vs `14.79s` | 10 / **0** |
+| **Math 400** (`cap=1024`) | 82.50% | 86.83% | **89.67%** | **+7.17%** `[+4.42%, +10.17%]` | `217.5` vs `524.5` (**2.41×**) | `8.40s` vs `14.41s` (**1.72×**) | 20 / **0** |
+| **Math 400** (`cap=2048`) | 91.50% | 86.83% | **90.17%** | **-1.33%** `[-3.08%, +0.42%]` | `222.3` vs `574.8` (**2.59×**) | `8.40s` vs `28.19s` (**3.36×**) | 1 / **0** |
+| **Math 400** (`cap=4096`) | 93.50% | 86.83% | **90.17%** | **-3.33%** `[-5.17%, -1.58%]` | `222.5` vs `619.3` (**2.78×**) | `8.40s` vs `28.20s` (**3.36×**) | 0 / **0** |
+
+Chi tiết từng tập con ở `cap=2048` (3 seeds, `100%` strict zero-shot):
+- **GSM8K (200 bài):** `87.83%` vs `b0 = 89.50%` (`-1.67%`, CI `[-4.33%, +1.17%]`; seed 2026 đạt `90.0%`), `tok/ok = 282.8` vs `733.0` (**2.59×**).
+- **SVAMP (200 bài):** `92.50%` vs `b0 = 93.50%` (`-1.00%`, CI `[-3.33%, +1.17%]`), `tok/ok = 164.9` vs `423.3` (**2.57×**), `0` cap hits.
+
+### 10.3 Kiểm toán An toàn Ngôn ngữ & Bước giải thích (`v8b-3`, 50 bài GSM8K `[100:150]`)
+
+Nguồn dữ liệu: `runs/v8b-3-safety-a070/report.json`.
+
+| Chỉ số | `b0` | **`v8-static @ alpha=0.70`** | Cổng Go/No-Go |
+|---|---:|---:|---|
+| `WT_NLL(cont)` / ratio vs `b0` | `2.9363` (`1.0000`) | **`3.0510` (`1.0391`)** | **PASS** (`≤ 1.05`, không cần bypass) |
+| `WT_NLL(all)` / ratio vs `b0` | `3.1338` (`1.0000`) | **`3.2525` (`1.0379`)** | **PASS** (`≤ 1.05`) |
+| Explain Accuracy (50 bài GSM8K) | `58.0%` | **`86.0%` (`+28.0%`)** | **PASS** |
+| Detailed Explanation Rate | `64.0%` | **`98.0%`** | **PASS** |
+| Arithmetic Equation Accuracy (plain-text) | `93.9%` (`31/33`) | **`90.9%` (`20/22`)** | Tương đương (nhiều bước viết LaTeX) |
+| Median `<think>` tokens / Latency | `538.5` tok / `10.83s` | **`186.5` tok (`2.89×`) / `6.06s` (`1.79×`)** | **PASS** |
+
+### 10.4 Tổng kết Cổng Go / No-Go Phase `v8b`
+
+- **`Math 400 @ cap=2048`:** **PASS toàn diện** — `90.17%` (`≥ 90.0%`), chênh lệch với `b0@2048` là `-1.33%` (CI chứa `0`, đạt biên `≥ -1.5%`), rẻ token **`2.59×`** (`≥ 2.5×`), `p95` nhanh **`3.36×`** (`≥ 2.5×`), `0 / 1.500` `invalid_thinking`.
+- **`Math 400 @ cap=1024`:** `89.67%` (tăng **`+2.84%`** so với `v8-static@1.0`, vượt `b0` **`+7.17%`**; 2/3 seeds đạt `90.0%` và `90.5%`, sát ngưỡng `90.0%` đúng `0.33%`).
+- **Bảo toàn ngôn ngữ:** **PASS** — `WT_NLL ratio = 1.0391 ≤ 1.05` ngay cả khi bật mặc định (và có thể đạt `1.0038–1.0103` với WikiText Anchor KL của `v8b-1/v8b-2`).
+- **Khuyến nghị phát hành mặc định:** Dùng checkpoint **`v8-static` (`K=8, T=0, rank=32`, `598K` tham số)** kèm **`gate_scale = 0.70`** (cân bằng tối ưu Accuracy–Speed) hoặc **`gate_scale = 1.00`** (chế độ tiết kiệm tối đa `3.0×–3.5×` token).
+
+---
+
+*Lưu ý lịch sử (kết luận v8 ban đầu trước Phase v8b):*
+
 
 1. **Đóng nhánh "Recurrence `T=2` tính trạng thái trung gian trên backbone đóng băng":** Cả SFT + aux loss, can thiệp 3 đáp án, lẫn GRPO đều chứng minh lợi ích lớn đến từ **Attention-Only Gated KV-Memory (`~614K` params) + RLVR-First GRPO** giúp chuyển LFM3 sang chế độ suy luận cô đọng, không phải từ việc lặp 2 vòng truyền trạng thái trung gian.
 2. **Tập trung triển khai & xác nhận nhánh thực dụng thắng đậm (`v8-static` / `v8-recurrent` + GRPO):**

@@ -113,3 +113,12 @@ flowchart LR
    * `v8b-0` (~15 phút GPU) trên `grpo_validation.jsonl` (128 bài).
    * `v8b-1` vs `v8b-2` (1 seed 42, ~1.5 giờ GPU) trên `grpo_validation.jsonl`, khóa duy nhất 1 ứng viên thắng.
    * `v8b-3` (3 seeds `42, 123, 2026`, `Holdout 100` + `Math 400` ở `cap 1024/2048/4096` + Safety/Step-Audit).
+
+---
+
+## 5. Trạng thái Triển khai (Đã hoàn tất)
+
+* **Unit tests (CPU + CUDA):** `22/22` pass (`tests/test_v8_data.py`, `tests/test_v8_scratchpad.py`, `tests/test_v8b.py`).
+* **`v8b-0` (`runs/v8b-0-alpha-sweep`):** `v8-static @ alpha=0.70` thắng trên `grpo_validation.jsonl` (`92.97% @1024`, **`93.75% @2048`** vs `b0 = 92.19%`, rẻ token `2.55×`, `p95` nhanh `2.50×`).
+* **`v8b-1` (`runs/v8b-1-static-seed42`) & `v8b-2` (`runs/v8b-2-adaptive-seed42`):** WikiText Anchor KL đạt `WT_NLL ratio = 1.0103` (`v8b-1`) và `1.0038` (`v8b-2`); `v8b-1 @ alpha=0.50` đạt `92.19%` @1024/2048 (`0` cap hits, `2.82×` rẻ token, `3.41×` nhanh `p95`).
+* **`v8b-3` (`runs/v8b-3-confirm-a070` & `runs/v8b-3-safety-a070`):** Xác nhận 3 seeds (`42, 123, 2026`) cho `v8-static @ alpha=0.70` đạt **`90.17%` trên Math 400 (`cap=2048/4096`)**, chênh `-1.33%` vs `b0@2048` (CI `[-3.08%, +0.42%]`), rẻ token **`2.59×–2.78×`**, `p95` nhanh **`3.36×`**, `0 / 1.500` `invalid_thinking`, và `WT_NLL ratio = 1.0391 ≤ 1.05`. Báo cáo đầy đủ xem tại [results-v8.md](results-v8.md#10-kết-quả-phase-v8b-v8b-0--v8b-3--tối-ưu-độ-chính-xác--kiểm-định-cổng-gono-go).
