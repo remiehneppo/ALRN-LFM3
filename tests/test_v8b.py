@@ -1,9 +1,52 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
 import numpy as np
 
+from alrn.common import digest, write_json, write_rows
+from alrn.latent.v8_pilot import previous_records
 from alrn.latent.v8_safety_eval import audit_visible_equations
+from alrn.latent.v8b_confirm_3seed import cache_record, check_cache
 from alrn.latent.v8b_grpo import compute_group_rewards, verify_disjoint_prompts
+
+
+class TestRolloutCache(unittest.TestCase):
+    def test_compare_matching_pilots_only(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            rows = [{"id": "a", "correct": True}]
+            report = {"questions_sha256": "x", "cap": 1024, "revision": "rev", "gpu": "gpu",
+                      "branches": {"static": {"records_sha256": digest(rows)}}}
+            write_json(out / "report.json", report)
+            write_rows(out / "transfer-static.jsonl", rows)
+            self.assertEqual(previous_records(out, report, rows), rows)
+            with self.assertRaises(ValueError):
+                previous_records(out, {**report, "cap": 2048}, rows)
+            write_rows(out / "transfer-static.jsonl", [{"id": "a", "correct": False}])
+            with self.assertRaises(ValueError):
+                previous_records(out, report, rows)
+
+    def test_require_matching_inputs_and_complete_outputs(self):
+        with TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / "receipt.json"
+            rows = Path(tmp) / "eval.jsonl"
+            inputs = {"weights": "abc", "gate_scale": 0.7, "math": "123"}
+            check_cache(receipt, inputs, [rows])
+            rows.write_text("{}")
+            with self.assertRaises(ValueError):
+                check_cache(receipt, inputs, [rows])
+            write_json(receipt, cache_record(inputs, [rows]))
+            check_cache(receipt, inputs, [rows])
+            for key in inputs:
+                with self.assertRaises(ValueError):
+                    check_cache(receipt, {**inputs, key: "changed"}, [rows])
+            rows.write_text("changed")
+            with self.assertRaises(ValueError):
+                check_cache(receipt, inputs, [rows])
+            rows.unlink()
+            with self.assertRaises(ValueError):
+                check_cache(receipt, inputs, [rows])
 
 
 class TestV8bGroupConditionalPenalty(unittest.TestCase):

@@ -8,6 +8,10 @@ from transformers import GenerationConfig
 
 from ..data import render
 
+GRADER_VERSION = "v8-numeric-v1"
+NUMERIC_FAMILIES = frozenset({"gsm8k", "svamp", "gsm1k", "gsm_symbolic"})
+FINAL_ANSWER_FAMILIES = frozenset({"gsm8k", "svamp", "gsm1k", "gsm_symbolic", "bbh"})
+
 _NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _BOXED = re.compile(r"\\boxed\{((?:[^{}]|\{[^{}]*\})+)\}")
 _UNIT_REJECT_WORDS = frozenset({"or", "and", "to", "vs", "versus"})
@@ -76,7 +80,7 @@ def verify_completion(tokenizer, ids, row, cap):
     answer = tokenizer.decode(ids[thinking + 1:-1], skip_special_tokens=False).strip()
     answer = re.sub(r"^(?:the (?:final )?answer is\s*:?|####)\s*", "", answer, flags=re.I)
     answer = answer.removesuffix(".").strip()
-    if row["family"] in ("gsm8k", "svamp"):
+    if row["family"] in NUMERIC_FAMILIES:
         parsed = final_number(answer)
         expected = number(row["answer"])
         if expected is None:
@@ -94,7 +98,7 @@ def reward(result, penalty):
 
 def render_problem(tokenizer, row):
     prompt = row["prompt"]
-    if row["family"] in ("gsm8k", "svamp", "bbh"):
+    if row["family"] in FINAL_ANSWER_FAMILIES:
         prompt += "\nAfter thinking, give only the final answer."
     return render(tokenizer, prompt)
 
