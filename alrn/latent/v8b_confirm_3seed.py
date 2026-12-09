@@ -10,22 +10,23 @@ comparing against cached b0 baselines with multi-seed paired bootstrap 95% CIs.
 
 import argparse
 import gc
+import math
 from pathlib import Path
 
 import torch
+import transformers
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from ..common import read_rows, write_json, write_rows
+from ..__main__ import exclusive
+from ..common import digest, file_hash, read_json, read_rows, write_json, write_rows
 from .scoring import rollout
 from .v8_confirm_3seed import SEEDS, agg_multi_seed, multi_seed_paired
 from .v8_grpo import MODEL_ID, REVISION, evaluate_branch
+from .v8_infer import load_for_inference
 from .v8_longcap_eval import derive_at_cap
 from .v8_scratchpad import (
-    V8_DEFAULT_LAYERS,
-    attach_v8,
     clear_v8_cache,
     detach_v8,
-    load_v8,
     set_v8_gate_scale,
 )
 from .v8_transfer import eval_split
@@ -34,6 +35,19 @@ from .v8b_grpo import (
     select_hard_gsm_rows,
     train_v8b_branch,
 )
+
+
+def check_cache(receipt, identity, outputs):
+    existing = [p for p in outputs if p.exists()]
+    if not existing and not receipt.exists():
+        return
+    if (not receipt.exists() or len(existing) != len(outputs)
+            or read_json(receipt) != cache_record(identity, outputs)):
+        raise ValueError(f"Unverified or incompatible rollout cache in {receipt.parent}; choose a fresh --output")
+
+
+def cache_record(identity, outputs):
+    return {"inputs": identity, "outputs": {p.name: file_hash(p) for p in outputs}}
 
 
 def main():
@@ -56,7 +70,13 @@ def main():
     parser.add_argument("--penalty-start", type=int, default=64)
     args = parser.parse_args()
 
-    args.output.mkdir(parents=True, exist_ok=True)
+    if not math.isfinite(args.gate_scale) or args.gate_scale < 0:
+        parser.error("--gate-scale must be finite and nonnegative")
+    with exclusive(args.output / ".confirm.lock"):
+        run(args)
+
+
+def run(args):
     holdout_rows = read_rows(args.seed42_v8_source / "eval-split.jsonl")
     math_rows = read_rows(args.data_dir / "gsm_test.jsonl") + read_rows(args.data_dir / "svamp.jsonl")
     row_by_id = {r["id"]: r for r in math_rows}
@@ -70,6 +90,14 @@ def main():
         4096: read_rows(args.v8_longcap_dir / "b0-cap4096.jsonl"),
     }
 
+    # These archived b0 files predate per-run receipts. Pin the released questions and records together.
+    references = read_json(Path(__file__).with_name("v8_b0_references.json"))
+    observed = {"holdout-1024": {"questions": digest(holdout_rows), "records": digest(b0_holdout)}}
+    for cap, rows in b0_by_cap.items():
+        observed[f"math-{cap}"] = {"questions": digest(math_rows), "records": digest(rows)}
+    if observed != references:
+        raise ValueError("Archived b0 references or questions changed; use v8_pilot for a fresh paired evaluation")
+
     tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=REVISION, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_ID,
@@ -81,17 +109,11 @@ def main():
         device_map={"": "cuda"},
     ).eval()
 
-    hard_gsm = select_hard_gsm_rows(
-        model,
-        tokenizer,
-        args.data_dir,
-        count=96,
-        cache_path=args.hard_gsm_cache,
-    )
-
+    hard_gsm = None
     holdout_res = {}
     math_by_cap = {1024: {}, 2048: {}, 4096: {}}
     train_meta = {}
+    provenance = {}
 
     for seed in SEEDS:
         seed_dir = args.output / f"seed-{seed}"
@@ -106,6 +128,9 @@ def main():
 
         if not (ckpt_dir / "v8_scratchpad.safetensors").exists():
             print(f"\n=== Training {args.branch_name} (seed={seed}) ===", flush=True)
+            if hard_gsm is None:
+                hard_gsm = select_hard_gsm_rows(model, tokenizer, args.data_dir, count=96,
+                                                cache_path=args.hard_gsm_cache)
             train_rows, _ = build_v8b_train_rows(
                 args.data_dir,
                 hard_gsm,
@@ -137,24 +162,40 @@ def main():
                 seed=seed,
                 out_dir=seed_dir,
             )
+            set_v8_gate_scale(model, args.gate_scale)
             train_meta[str(seed)] = tinfo
         else:
             print(f"\n=== Reusing checkpoint {ckpt_dir} ===", flush=True)
             detach_v8(model)
-            attach_v8(
-                model,
-                layers=V8_DEFAULT_LAYERS,
-                num_slots=8,
-                num_loops=0,
-                rank=32,
-                adaptive_gate=args.adaptive_gate,
-            )
-            load_v8(model, ckpt_dir)
-
-        set_v8_gate_scale(model, args.gate_scale)
+            manifest = read_json(ckpt_dir / "manifest.json")
+            if (manifest.get("seed", seed) != seed
+                    or manifest["v8"].get("adaptive_gate", False) != args.adaptive_gate):
+                raise ValueError(f"Checkpoint seed or gate type differs from requested branch at {ckpt_dir}")
+            load_for_inference(model, ckpt_dir, args.gate_scale)
 
         # 1. Holdout 100 at cap=1024
         holdout_path = seed_dir / f"eval-{args.branch_name}.jsonl"
+        m1024_path = seed_dir / f"transfer-{args.branch_name}-400.jsonl"
+        m2048_path = seed_dir / f"transfer-{args.branch_name}-400-cap2048.jsonl"
+        m4096_path = seed_dir / f"transfer-{args.branch_name}-400-cap4096.jsonl"
+        outputs = [holdout_path, m1024_path, m2048_path, m4096_path]
+        source_dir = Path(__file__).parent
+        source_names = ("scoring.py", "v8_longcap_eval.py", "v8_scratchpad.py",
+                        "v8_transfer.py", "v8_grpo.py", "v8b_confirm_3seed.py")
+        identity = {
+            "model": MODEL_ID, "revision": REVISION, "seed": seed, "branch": args.branch_name,
+            "manifest": file_hash(ckpt_dir / "manifest.json"),
+            "weights": file_hash(ckpt_dir / "v8_scratchpad.safetensors"),
+            "adaptive_gate": args.adaptive_gate, "gate_scale": args.gate_scale,
+            "holdout": digest(holdout_rows), "math": digest(math_rows), "caps": [1024, 2048, 4096],
+            "generation": "greedy-longcap-v1", "torch": str(torch.__version__),
+            "transformers": transformers.__version__, "gpu": torch.cuda.get_device_name(),
+            "source": {name: file_hash(source_dir / name) for name in source_names},
+            "prompt_template": digest(tokenizer.chat_template),
+            "render": file_hash(source_dir.parent / "data.py"),
+        }
+        receipt = seed_dir / f"rollouts-{args.branch_name}.json"
+        check_cache(receipt, identity, outputs)
         if holdout_path.exists():
             holdout_res[seed] = read_rows(holdout_path)
         else:
@@ -164,7 +205,6 @@ def main():
             )
 
         # 2. Math 400 at cap=1024
-        m1024_path = seed_dir / f"transfer-{args.branch_name}-400.jsonl"
         if m1024_path.exists():
             m1024 = read_rows(m1024_path)
         else:
@@ -175,8 +215,6 @@ def main():
         math_by_cap[1024][seed] = m1024
 
         # 3. Re-run only cap-hit problems at cap=4096 to derive exact cap=2048 and cap=4096
-        m2048_path = seed_dir / f"transfer-{args.branch_name}-400-cap2048.jsonl"
-        m4096_path = seed_dir / f"transfer-{args.branch_name}-400-cap4096.jsonl"
         if m2048_path.exists() and m4096_path.exists():
             math_by_cap[2048][seed] = read_rows(m2048_path)
             math_by_cap[4096][seed] = read_rows(m4096_path)
@@ -198,6 +236,10 @@ def main():
             write_rows(m2048_path, math_by_cap[2048][seed])
             write_rows(m4096_path, math_by_cap[4096][seed])
 
+        record = cache_record(identity, outputs)
+        write_json(receipt, record)
+        provenance[str(seed)] = {"receipt": str(receipt.relative_to(args.output)), "sha256": file_hash(receipt),
+                                 "weights": identity["weights"]}
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -211,6 +253,9 @@ def main():
         "gate_scale": args.gate_scale,
         "seeds": list(SEEDS),
         "train": train_meta,
+        "rollouts": provenance,
+        "b0_references": references,
+        "timing": "long-cap prefix derivation; truncated rows use estimated seconds",
         "holdout_100": {
             "b0": agg_multi_seed({42: b0_holdout}),
             args.branch_name: agg_multi_seed(holdout_res),

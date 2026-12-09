@@ -181,7 +181,7 @@ Nguồn dữ liệu: `runs/v8b-3-confirm-a070/report.json`.
 
 | Tập đánh giá & Cap | `b0` Acc | `v8-static @ 1.0` | **`v8-static @ 0.70`** | Δ vs `b0` (95% CI) | Tok/OK (`v8@0.70` vs `b0`) | p95 (`v8@0.70` vs `b0`) | Cap / Inv |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **Holdout 100** (`cap=1024`) | 30.00% | 87.33% | **88.33%** | **+58.33%** `[+48.0%, +68.7%]` | `390.3` vs `2831.7` (**7.26×**) | `11.34s` vs `14.79s` | 10 / **0** |
+| **Holdout 100** (`cap=1024`) | 30.00% | 84.33% | **88.33%** | **+58.33%** `[+48.0%, +68.7%]` | `390.3` vs `2831.7` (**7.26×**) | `11.34s` vs `14.79s` | 10 / **0** |
 | **Math 400** (`cap=1024`) | 82.50% | 86.83% | **89.67%** | **+7.17%** `[+4.42%, +10.17%]` | `217.5` vs `524.5` (**2.41×**) | `8.40s` vs `14.41s` (**1.72×**) | 20 / **0** |
 | **Math 400** (`cap=2048`) | 91.50% | 86.83% | **90.17%** | **-1.33%** `[-3.08%, +0.42%]` | `222.3` vs `574.8` (**2.59×**) | `8.40s` vs `28.19s` (**3.36×**) | 1 / **0** |
 | **Math 400** (`cap=4096`) | 93.50% | 86.83% | **90.17%** | **-3.33%** `[-5.17%, -1.58%]` | `222.5` vs `619.3` (**2.78×**) | `8.40s` vs `28.20s` (**3.36×**) | 0 / **0** |
@@ -205,10 +205,35 @@ Nguồn dữ liệu: `runs/v8b-3-safety-a070/report.json`.
 
 ### 10.4 Tổng kết Cổng Go / No-Go Phase `v8b`
 
-- **`Math 400 @ cap=2048`:** **PASS toàn diện** — `90.17%` (`≥ 90.0%`), chênh lệch với `b0@2048` là `-1.33%` (CI chứa `0`, đạt biên `≥ -1.5%`), rẻ token **`2.59×`** (`≥ 2.5×`), `p95` nhanh **`3.36×`** (`≥ 2.5×`), `0 / 1.500` `invalid_thinking`.
+- **`Math 400 @ cap=2048`** đạt 90,17% accuracy và giảm 2,59× token/bài đúng. Chênh lệch điểm là −1,33 điểm phần trăm (CI 95% [−3,08; +0,42]). Cận dưới vượt mức hụt cho phép 1,5 điểm. Tỷ lệ p95 3,36× có sử dụng thời gian ước lượng khi cắt rollout dài. Cổng latency cần phép đo trực tiếp trên tập đầy đủ.
 - **`Math 400 @ cap=1024`:** `89.67%` (tăng **`+2.84%`** so với `v8-static@1.0`, vượt `b0` **`+7.17%`**; 2/3 seeds đạt `90.0%` và `90.5%`, sát ngưỡng `90.0%` đúng `0.33%`).
 - **Bảo toàn ngôn ngữ:** **PASS** — `WT_NLL ratio = 1.0391 ≤ 1.05` ngay cả khi bật mặc định (và có thể đạt `1.0038–1.0103` với WikiText Anchor KL của `v8b-1/v8b-2`).
 - **Khuyến nghị phát hành mặc định:** Dùng checkpoint **`v8-static` (`K=8, T=0, rank=32`, `598K` tham số)** kèm **`gate_scale = 0.70`** (cân bằng tối ưu Accuracy–Speed) hoặc **`gate_scale = 1.00`** (chế độ tiết kiệm tối đa `3.0×–3.5×` token).
+
+### 10.5 Pilot inference và kiểm tra lại ngày 08/12/2026
+
+Checkpoint triển khai cục bộ nằm ở `runs/v8-deploy-static-a070/checkpoint`. Trọng số khớp SHA-256 của seed 123 (`cd077e8f1a59da8135810dadd7447d13c36696a023f5c8bf4bbce6a0d40a47f1`), manifest lưu `v8.gate_scale=0.70`. CLI đọc kiến trúc và hệ số từ manifest; `--gate-scale` ghi đè cho từng lần chạy. Bản seed 123 cũ có đúng hash trên cũng dùng 0.70 khi thiếu trường hệ số. Các checkpoint cũ khác mặc định 1.00.
+
+```bash
+.venv/bin/python -m alrn.latent.v8_infer --prompt 'What is 7 times 8?'
+.venv/bin/python -m alrn.latent.v8_pilot --cap 2048 --per-family 20 --output runs/direct-next
+.venv/bin/python -m alrn.latent.v8_pilot --cap 1024 --loop-probe --per-family 8 --output runs/loop-next
+```
+
+Mỗi lần đo dùng thư mục output mới. Báo cáo ghi cấu hình, hash tập đề, accuracy, token/bài đúng, p50/p95 thời gian sinh đồng bộ CUDA và chênh lệch ghép cặp. Để theo dõi checkpoint tiếp theo, dùng cùng cap và số bài mỗi tập, truyền `--checkpoint` và `--previous` trỏ tới thư mục pilot đã hoàn tất. `progress.json` cập nhật sau mỗi nhánh, `report.json` đánh dấu hoàn tất. Với xác nhận ba seed, JSONL cũ thiếu chứng từ nguồn gốc chỉ phục vụ đối chiếu lịch sử; lần xác nhận mới cần thư mục output mới.
+
+Kiểm lại rollout gốc cho Holdout 100 ở hệ số 1.00 cho 86, 89, 78 câu đúng tương ứng seed 42, 123, 2026. Tổng là 253/300 = 84,33%. Math 400 ở hệ số 0.70 cho 354/360/362 câu đúng ở cap 1.024 và 354/362/366 ở cap 2.048.
+
+**Đo trực tiếp trên RTX 5060 Ti, batch 1, seed adapter 123.** Lấy mẫu ngẫu nhiên cố định, chia đều GSM8K và SVAMP. Thời gian tính từ lúc bắt đầu sinh đến khi GPU hoàn tất, sau warm-up.
+
+| Cap | Mẫu | Đúng b0 → static | Token/bài đúng b0 → static | p95 giây b0 → static |
+|---:|---:|---:|---:|---:|
+| 1.024 | 8 | 8 → 8 | 224,0 → 145,4 | 7,06 → 4,32 |
+| 2.048 | 40 | 37 → 36 | 596,4 → 259,0 | 27,06 → 8,25 |
+
+Ở cap 2.048, p95 cải thiện 3,28× trên mẫu này. Token/bài đúng cải thiện 2,30×, dưới ngưỡng 2,5×. Accuracy chênh −2,5 điểm (CI bootstrap ghép cặp [−7,5; 0]). Cả 80 lượt đều tái hiện đáp án và độ dài từ rollout lịch sử của nhánh tương ứng. Giữ chế độ 1.024 ở mức pilot. Thời gian đo lại trên 40 bài chưa đủ để mở mặc định cap 2.048. Dữ liệu nằm trong `runs/pilot-direct-1024-01/` và `runs/pilot-direct-2048-40/`.
+
+**Thử nghiệm loop.** 16 đề pointer/state mới (seed tạo đề 20261208, độ sâu 3–6), cap 1.024, cùng môi trường sinh greedy. Static GRPO seed 123 đạt 16/16, median 338,5 completion token. Hai checkpoint SFT seed 42 cùng train 512 bước đạt 8/16 ở T=0 và 7/16 ở T=1, cùng median 40 token. CI ghép cặp của chênh lệch T=1 trừ T=0 là [−25; +12,5] điểm. Nhánh SFT T=1 có thêm loss giám sát trạng thái trung gian. Khi tráo slot, cả donor, self, same-mid và random đều cho đáp án tái tổ hợp ở 1/16 ca. Trên 3 cặp mà cả hai đề ban đầu đều đúng, tất cả can thiệp vẫn giữ đáp án gốc. Chưa đạt điều kiện mở rộng train loop. Rollout và can thiệp nằm trong `runs/pilot-loop-01/`.
 
 ---
 

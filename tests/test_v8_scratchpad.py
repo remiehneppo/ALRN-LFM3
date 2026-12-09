@@ -6,6 +6,7 @@ import unittest
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from alrn.latent.v8_infer import load_for_inference
 from alrn.latent.v8_scratchpad import (
     V8_DEFAULT_LAYERS,
     _extract_prompt_mask,
@@ -303,6 +304,21 @@ class TestV8ScratchpadCUDA(unittest.TestCase):
             stats = v8_gate_stats(self.model)
             self.assertEqual(len(stats), len(V8_DEFAULT_LAYERS))
             self.assertGreater(stats[str(V8_DEFAULT_LAYERS[0])]["readout_gate_abs_mean"], 0.2)
+
+    def test_inference_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp)
+            for adaptive in (False, True):
+                with self.subTest(adaptive=adaptive):
+                    attach_v8(self.model, num_loops=0, adaptive_gate=adaptive)
+                    set_v8_gate_scale(self.model, 0.7)
+                    save_v8(self.model, ckpt)
+                    detach_v8(self.model)
+                    self.assertEqual(load_for_inference(self.model, ckpt), 0.7)
+                    self.assertEqual(self.model._v8_state["adaptive_gate"], adaptive)
+                    detach_v8(self.model)
+                    self.assertEqual(load_for_inference(self.model, ckpt, 0.0), 0.0)
+                    detach_v8(self.model)
 
     def test_gate_scale_zero_matches_b0_and_scales_output(self):
         attach_v8(self.model, layers=V8_DEFAULT_LAYERS, num_slots=8, num_loops=0, rank=32)

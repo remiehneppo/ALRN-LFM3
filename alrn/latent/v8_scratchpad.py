@@ -574,6 +574,7 @@ def save_v8(model, path, metadata=None):
             "num_loops": state["num_loops"],
             "rank": state["rank"],
             "reset_before_step": state["reset_before_step"],
+            "gate_scale": state["gate_scale"],
             "adaptive_gate": state.get("adaptive_gate", False),
         },
         "weights_sha256": file_hash(weights),
