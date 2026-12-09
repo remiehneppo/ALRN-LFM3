@@ -13,7 +13,7 @@ from huggingface_hub import hf_hub_download
 import pyarrow.ipc as ipc
 
 from ..common import digest, file_hash, read_rows, write_json, write_rows
-from .scoring import NUMERIC_FAMILIES, number
+from .scoring import CHOICE_FAMILIES, NUMERIC_FAMILIES, number
 from .v8_grpo import build_splits
 
 GSM1K_REPO = "ScaleAI/gsm1k"
@@ -196,6 +196,10 @@ def validate_questions(rows):
         seen_ids.add(qid)
         if row["family"] in NUMERIC_FAMILIES and number(str(row["answer"])) is None:
             raise ValueError(f"Invalid numeric target for {qid!r}: {row['answer']!r}")
+        if row["family"] in CHOICE_FAMILIES:
+            ans = str(row["answer"]).strip().upper()
+            if len(ans) != 1 or ans not in "ABCDEFGHIJ":
+                raise ValueError(f"Invalid choice target for {qid!r}: {row['answer']!r}")
         if row["family"] == "gsm_symbolic" or "template_id" in row or "instance" in row:
             symbolic_rows.append(row)
     if symbolic_rows:

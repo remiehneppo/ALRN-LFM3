@@ -8,8 +8,9 @@ from transformers import GenerationConfig
 
 from ..data import render
 
-GRADER_VERSION = "v8-numeric-v1"
+GRADER_VERSION = "v8-numeric-choice-v2"
 NUMERIC_FAMILIES = frozenset({"gsm8k", "svamp", "gsm1k", "gsm_symbolic"})
+CHOICE_FAMILIES = frozenset({"mmlu_pro"})
 FINAL_ANSWER_FAMILIES = frozenset({"gsm8k", "svamp", "gsm1k", "gsm_symbolic", "bbh"})
 
 _NUMBER = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
@@ -66,6 +67,48 @@ def final_number(answer):
     return None
 
 
+def final_choice(answer: str, valid_letters: str = "ABCDEFGHIJ") -> str | None:
+    """Extract a single unambiguous multiple-choice letter (A-J) from a model completion."""
+    if not answer or not isinstance(answer, str):
+        return None
+    allowed = set(valid_letters.upper())
+
+    def _match_letter(text: str) -> str | None:
+        s = text.strip().rstrip(".").strip()
+        m = re.fullmatch(
+            r"(?:(?:the\s+)?(?:final\s+)?answer(?:\s+is)?\s*:?\s*)?(?:option\s+)?\(?([A-Za-z])\)?",
+            s,
+            flags=re.I,
+        )
+        if m:
+            ch = m.group(1).upper()
+            return ch if ch in allowed else None
+        return None
+
+    boxed = list(_BOXED.finditer(answer))
+    if len(boxed) > 1:
+        return None
+    if len(boxed) == 1:
+        trailing = answer[boxed[0].end():].strip().rstrip(".").strip()
+        if trailing and re.search(r"[A-Za-z0-9]", trailing):
+            return None
+        return _match_letter(boxed[0].group(1))
+
+    direct = _match_letter(answer)
+    if direct is not None:
+        return direct
+
+    cleaned = answer.strip()
+    m_prefix = re.match(r"^(?:\(([A-Za-z])\)|([A-Za-z])\.)(?:\s+\S.*)?$", cleaned, flags=re.S)
+    if m_prefix:
+        ch = (m_prefix.group(1) or m_prefix.group(2)).upper()
+        if ch in allowed:
+            other_markers = {x.upper() for x in re.findall(r"\(([A-Za-z])\)", cleaned)}
+            if len(other_markers - {ch}) == 0:
+                return ch
+    return None
+
+
 def verify_completion(tokenizer, ids, row, cap):
     closing = tokenizer.convert_tokens_to_ids("</think>")
     eos = bool(ids) and ids[-1] == tokenizer.eos_token_id
@@ -85,6 +128,11 @@ def verify_completion(tokenizer, ids, row, cap):
         expected = number(row["answer"])
         if expected is None:
             raise ValueError(f"Invalid numeric target: {row['id']}")
+    elif row["family"] in CHOICE_FAMILIES:
+        parsed = final_choice(answer)
+        expected = row["answer"].strip().upper()
+        if len(expected) != 1 or expected not in "ABCDEFGHIJ":
+            raise ValueError(f"Invalid choice target: {row['id']}")
     else:
         parsed = answer or None
         expected = row["answer"]
@@ -98,7 +146,9 @@ def reward(result, penalty):
 
 def render_problem(tokenizer, row):
     prompt = row["prompt"]
-    if row["family"] in FINAL_ANSWER_FAMILIES:
+    if row["family"] in CHOICE_FAMILIES:
+        prompt += "\nAfter thinking, give only the final option letter (A-J)."
+    elif row["family"] in FINAL_ANSWER_FAMILIES:
         prompt += "\nAfter thinking, give only the final answer."
     return render(tokenizer, prompt)
 

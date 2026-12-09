@@ -71,7 +71,7 @@ class TestBenchDataAndScoring(unittest.TestCase):
             res = verify_completion(tok, ids, row, cap=1024)
             self.assertTrue(res["correct"])
             self.assertEqual(res["format_status"], "ok")
-        self.assertEqual(GRADER_VERSION, "v8-numeric-v1")
+        self.assertEqual(GRADER_VERSION, "v8-numeric-choice-v2")
 
     def test_normalization_and_dedup_rules(self):
         self.assertEqual(normalize_prompt("  What  IS  2 + 3? "), "what is 2 + 3?")

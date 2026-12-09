@@ -173,17 +173,18 @@ def paired_bootstrap(
 
     rng = np.random.default_rng(seed)
 
-    if mode == "math400":
+    if mode in ("math400", "bbh_unseen", "mmlu_pro"):
+        stratum_key = "family" if mode == "math400" else "task" if mode == "bbh_unseen" else "category"
         strata = defaultdict(list)
         for pos, r in enumerate(s_list):
-            strata[r["family"]].append(pos)
+            strata[r[stratum_key]].append(pos)
         parts = []
-        for fam in sorted(strata):
-            positions = np.asarray(strata[fam], dtype=np.int64)
+        for stratum in sorted(strata):
+            positions = np.asarray(strata[stratum], dtype=np.int64)
             parts.append(positions[rng.integers(len(positions), size=(draws, len(positions)))])
         idx = np.concatenate(parts, axis=1)
         out = _bootstrap_metric_stats(s_cor, b_cor, s_tok, b_tok, s_sec, b_sec, idx)
-        out["unit"] = "stratified_by_family"
+        out["unit"] = f"stratified_by_{stratum_key}"
     elif mode == "gsm1k":
         idx = rng.integers(len(ids), size=(draws, len(ids)))
         out = _bootstrap_metric_stats(s_cor, b_cor, s_tok, b_tok, s_sec, b_sec, idx)
@@ -494,22 +495,24 @@ def analyze_run(
         "mechanism": mechanism_breakdown(static_rows, b0_rows),
     }
 
-    if mode == "math400":
-        by_fam = {}
-        for fam in sorted({r["family"] for r in static_rows}):
-            sf = [r for r in static_rows if r["family"] == fam]
-            bf = [r for r in b0_rows if r["family"] == fam]
-            by_fam[fam] = {
+    if mode in ("math400", "bbh_unseen", "mmlu_pro"):
+        stratum_key = "family" if mode == "math400" else "task" if mode == "bbh_unseen" else "category"
+        by_stratum = {}
+        for key in sorted({r[stratum_key] for r in static_rows}):
+            sf = [r for r in static_rows if r[stratum_key] == key]
+            bf = [r for r in b0_rows if r[stratum_key] == key]
+            by_stratum[key] = {
                 "b0": summarize_branch(bf),
                 "static": summarize_branch(sf),
                 "paired_cells": paired_contingency(sf, bf),
                 "mechanism": mechanism_breakdown(sf, bf),
             }
-        summary["by_family"] = by_fam
-        if hist_static and hist_static.exists():
-            summary["history_diff_static"] = compare_with_history(static_rows, read_rows(hist_static))
-        if hist_b0 and hist_b0.exists():
-            summary["history_diff_b0"] = compare_with_history(b0_rows, read_rows(hist_b0))
+        summary[f"by_{stratum_key}"] = by_stratum
+        if mode == "math400":
+            if hist_static and hist_static.exists():
+                summary["history_diff_static"] = compare_with_history(static_rows, read_rows(hist_static))
+            if hist_b0 and hist_b0.exists():
+                summary["history_diff_b0"] = compare_with_history(b0_rows, read_rows(hist_b0))
 
     if mode == "gsm1k" and dataset_manifest is not None:
         dm = read_json(dataset_manifest)
@@ -553,7 +556,7 @@ def analyze_run(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--mode", choices=("math400", "gsm1k", "gsm_symbolic"), required=True)
+    parser.add_argument("--mode", choices=("math400", "gsm1k", "gsm_symbolic", "bbh_unseen", "mmlu_pro"), required=True)
     parser.add_argument("--dataset-manifest", type=Path, default=None)
     parser.add_argument("--hist-static", type=Path, default=DEFAULT_HIST_STATIC)
     parser.add_argument("--hist-b0", type=Path, default=DEFAULT_HIST_B0)

@@ -303,7 +303,7 @@ def run_paired_blocks(
                     continue
                 rec, completion_text = run_one(b, row)
                 rec = {**rec, "run_fingerprint": journal.fingerprint, "branch": b}
-                for extra in ("template_id", "instance", "original_id", "original_in_math400"):
+                for extra in ("template_id", "instance", "original_id", "original_in_math400", "task", "category"):
                     if extra in row and extra not in rec:
                         rec[extra] = row[extra]
                 journal.record(b, rec, completion_text)

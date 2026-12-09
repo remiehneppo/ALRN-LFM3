@@ -3,19 +3,14 @@
 import argparse
 import math
 from pathlib import Path
-import time
-
-import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
 
 from ..common import read_json
-from ..data import render
 from .v8_grpo import MODEL_ID, REVISION
-from .v8_scratchpad import attach_v8, bypass_v8, clear_v8_cache, load_v8, set_v8_gate_scale
+from .v8_scratchpad import attach_v8, load_v8, set_v8_gate_scale
 
 
 # Legacy seed-123 release predates deployment settings in the manifest.
-DEFAULT_CHECKPOINT = Path("runs/v8-confirm-3seed/seed-123/v8-static/checkpoint")
+DEFAULT_CHECKPOINT = Path("runs/v8-deploy-static-a070/checkpoint")
 PILOT_SHA256 = "cd077e8f1a59da8135810dadd7447d13c36696a023f5c8bf4bbce6a0d40a47f1"
 
 
@@ -34,6 +29,8 @@ def load_for_inference(model, checkpoint, gate_scale=None):
 
 
 def main():
+    from .v8_runtime import DeploymentPolicy, V8DeploymentRuntime
+
     parser = argparse.ArgumentParser(description="Run inference with a trained v8 KV-Memory checkpoint")
     parser.add_argument(
         "--checkpoint",
@@ -45,50 +42,49 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--bypass", action="store_true", help="Disable v8 memory (run exact b0)")
     parser.add_argument("--gate-scale", type=float, help="Override checkpoint deployment scale")
+    parser.add_argument("--domain", type=str, default="math", help="Request domain for policy routing")
+    parser.add_argument("--no-thinking", action="store_true", help="Disable thinking (routes automatically to b0_bypass)")
+    parser.add_argument("--temperature", type=float, default=None, help="Enable sampling when set (>0)")
+    parser.add_argument("--top-p", type=float, default=0.95)
+    parser.add_argument("--telemetry-log", type=Path, default=None, help="Optional JSONL telemetry output path")
+    parser.add_argument("--request-id", type=str, default=None)
+    parser.add_argument("--expected-sha256", type=str, default=None)
     args = parser.parse_args()
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=REVISION, trust_remote_code=True)
-    model = AutoModelForCausalLM.from_pretrained(
-        MODEL_ID,
-        revision=REVISION,
-        code_revision=REVISION,
-        trust_remote_code=True,
-        attn_implementation="sdpa",
-        dtype=torch.bfloat16,
-        device_map={"": "cuda"},
-    ).eval()
-
-    scale = load_for_inference(model, args.checkpoint, args.gate_scale)
-
-    rendered = render(tokenizer, args.prompt)
-    inputs = tokenizer(rendered, add_special_tokens=False, return_tensors="pt").to(model.device)
-    settings = GenerationConfig(
-        max_new_tokens=args.max_new_tokens,
-        do_sample=False,
-        eos_token_id=tokenizer.eos_token_id,
-        pad_token_id=tokenizer.pad_token_id,
-        use_cache=True,
-        disable_compile=True,
-    )
-
-    clear_v8_cache(model)
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
-        if args.bypass:
-            with bypass_v8(model):
-                out = model.generate(**inputs, generation_config=settings)
+    expected_sha = args.expected_sha256
+    if expected_sha is None:
+        if args.checkpoint.resolve() in (
+            DEFAULT_CHECKPOINT.resolve(),
+            Path("runs/v8-confirm-3seed/seed-123/v8-static/checkpoint").resolve(),
+        ):
+            expected_sha = PILOT_SHA256
         else:
-            out = model.generate(**inputs, generation_config=settings)
-    torch.cuda.synchronize()
-    elapsed = time.perf_counter() - t0
+            expected_sha = read_json(args.checkpoint / "manifest.json")["weights_sha256"]
 
-    gen_ids = out[0, inputs.input_ids.shape[1]:].tolist()
-    text = tokenizer.decode(gen_ids, skip_special_tokens=False)
-    v8_cfg = model._v8_state
-    mode = "b0 (bypass)" if args.bypass else f"v8 (K={v8_cfg['num_slots']}, T={v8_cfg['num_loops']}, gate_scale={scale})"
-    print(f"[{mode}] tokens={len(gen_ids)} time={elapsed:.2f}s\n")
-    print(text)
+    policy = DeploymentPolicy(checkpoint=args.checkpoint, expected_weights_sha256=expected_sha)
+    runtime = V8DeploymentRuntime.from_pretrained(
+        policy,
+        telemetry_path=args.telemetry_log,
+        gate_scale_override=args.gate_scale,
+    )
+    sampling = {"temperature": args.temperature, "top_p": args.top_p, "top_k": 0} if args.temperature else None
+    result = runtime.generate(
+        args.prompt,
+        enable_thinking=not args.no_thinking,
+        max_new_tokens=args.max_new_tokens,
+        domain=args.domain,
+        sampling=sampling,
+        force_bypass=args.bypass,
+        request_id=args.request_id,
+    )
+    v8_cfg = runtime.model._v8_state
+    mode = (
+        f"b0 ({result['route_reason']})"
+        if result["route"] == "b0_bypass"
+        else f"v8 (K={v8_cfg['num_slots']}, T={v8_cfg['num_loops']}, gate_scale={result['gate_scale']})"
+    )
+    print(f"[{mode}] tokens={result['total_completion_tokens']} think={result['thinking_tokens']} time={result['seconds']:.2f}s\n")
+    print(result["text"])
 
 
 if __name__ == "__main__":
