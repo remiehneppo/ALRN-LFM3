@@ -1,14 +1,15 @@
-"""Production-ready deployment runtime, policy routing, and JSONL telemetry for v8-static."""
+"""Production-ready deployment runtime, policy routing, streaming, and JSONL telemetry for v8-static."""
 
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
+import threading
 import time
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig, TextIteratorStreamer
 
 from ..common import file_hash, read_json
 from .v8_grpo import MODEL_ID, REVISION
@@ -32,6 +33,9 @@ DEFAULT_ALLOWED_DOMAINS = (
     "temporal_sequences",
     "disambiguation_qa",
     "date_understanding",
+    "vi_math",
+    "vietnamese_math",
+    "vi_reasoning",
 )
 
 DEFAULT_BLOCKED_DOMAINS = (
@@ -43,12 +47,14 @@ DEFAULT_BLOCKED_DOMAINS = (
 
 @dataclass(frozen=True)
 class DeploymentPolicy:
-    """Verified deployment gates for v8-static @ 0.70 (Track A)."""
+    """Verified deployment gates for v8-static @ 0.70 (Track A + Pilot Hardening)."""
 
     checkpoint: Path = DEPLOY_CHECKPOINT
     expected_weights_sha256: str = PILOT_SHA256
     gate_scale: float = 0.70
     max_cap_for_v8: int = 2048
+    max_turns_for_v8: int = 6
+    max_cap_by_domain: tuple[tuple[str, int], ...] = ()
     allowed_domains: tuple[str, ...] = DEFAULT_ALLOWED_DOMAINS
     blocked_domains: tuple[str, ...] = DEFAULT_BLOCKED_DOMAINS
     allow_sampling: bool = True
@@ -82,7 +88,7 @@ def append_telemetry(telemetry_path: Path, record: dict) -> None:
 
 
 class V8DeploymentRuntime:
-    """Single-model runtime enforcing DeploymentPolicy routing and structured telemetry."""
+    """Thread-safe single-GPU runtime enforcing DeploymentPolicy routing and structured telemetry."""
 
     def __init__(
         self,
@@ -100,6 +106,14 @@ class V8DeploymentRuntime:
         self.weights_sha256 = weights_sha256
         self.gate_scale = float(gate_scale)
         self.telemetry_path = telemetry_path
+        self._lock = threading.Lock()
+        self._telemetry_lock = threading.Lock()
+
+    def _cap_limit_for_domain(self, norm_domain: str) -> int:
+        for dom, cap in self.policy.max_cap_by_domain:
+            if dom == norm_domain:
+                return int(cap)
+        return int(self.policy.max_cap_for_v8)
 
     def decide_route(
         self,
@@ -109,6 +123,7 @@ class V8DeploymentRuntime:
         domain: str,
         do_sample: bool,
         force_bypass: bool = False,
+        user_turns: int = 1,
     ) -> tuple[str, str]:
         """Determine whether a request uses `v8_static` or falls back to `b0_bypass`."""
         if force_bypass:
@@ -117,12 +132,15 @@ class V8DeploymentRuntime:
             return "b0_bypass", "thinking_disabled"
         if max_new_tokens < 1:
             raise ValueError(f"max_new_tokens must be >= 1, got {max_new_tokens}")
-        if max_new_tokens > self.policy.max_cap_for_v8:
-            return "b0_bypass", f"cap_exceeds_max:{max_new_tokens}>{self.policy.max_cap_for_v8}"
+        if user_turns > self.policy.max_turns_for_v8:
+            return "b0_bypass", f"turns_exceed_max:{user_turns}>{self.policy.max_turns_for_v8}"
         if do_sample and not self.policy.allow_sampling:
             return "b0_bypass", "sampling_disabled"
 
         norm_domain = domain.strip().lower().replace(" ", "_")
+        cap_limit = self._cap_limit_for_domain(norm_domain)
+        if max_new_tokens > cap_limit:
+            return "b0_bypass", f"cap_exceeds_max:{max_new_tokens}>{cap_limit}"
         if norm_domain in self.policy.blocked_domains:
             return "b0_bypass", f"blocked_domain:{norm_domain}"
         if norm_domain not in self.policy.allowed_domains:
@@ -163,18 +181,19 @@ class V8DeploymentRuntime:
             telemetry_path=telemetry_path,
         )
 
-    @torch.inference_mode()
-    def generate(
+    def _prepare_inputs(
         self,
-        prompt: str,
+        messages: list[dict],
         *,
-        enable_thinking: bool = True,
-        max_new_tokens: int = 1024,
-        domain: str = "math",
-        sampling: dict | None = None,
-        force_bypass: bool = False,
-        request_id: str | None = None,
-    ) -> dict:
+        enable_thinking: bool,
+        max_new_tokens: int,
+        domain: str,
+        sampling: dict | None,
+        force_bypass: bool,
+    ):
+        if not messages:
+            raise ValueError("`messages` must be non-empty")
+        user_turns = sum(1 for m in messages if m.get("role") == "user")
         do_sample = sampling is not None
         route, route_reason = self.decide_route(
             enable_thinking=enable_thinking,
@@ -182,10 +201,10 @@ class V8DeploymentRuntime:
             domain=domain,
             do_sample=do_sample,
             force_bypass=force_bypass,
+            user_turns=max(1, user_turns),
         )
-
         rendered = self.tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
+            messages,
             tokenize=False,
             enable_thinking=enable_thinking,
             add_generation_prompt=True,
@@ -200,46 +219,46 @@ class V8DeploymentRuntime:
             use_cache=True,
             disable_compile=True,
         )
+        return route, route_reason, user_turns, do_sample, inputs, settings
 
-        clear_v8_cache(self.model)
-        use_cuda = next(self.model.parameters()).is_cuda
-        if use_cuda:
-            torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullcontext():
-            if route == "b0_bypass":
-                with bypass_v8(self.model):
-                    out = self.model.generate(**inputs, generation_config=settings)
-            else:
-                out = self.model.generate(**inputs, generation_config=settings)
-        if use_cuda:
-            torch.cuda.synchronize()
-        elapsed = time.perf_counter() - t0
+    def _finalize_output(
+        self,
+        *,
+        out_ids: list[int],
+        prompt_tokens: int,
+        elapsed: float,
+        route: str,
+        route_reason: str,
+        domain: str,
+        enable_thinking: bool,
+        max_new_tokens: int,
+        do_sample: bool,
+        user_turns: int,
+        request_id: str | None,
+    ) -> dict:
+        if self.tokenizer.eos_token_id in out_ids:
+            out_ids = out_ids[:out_ids.index(self.tokenizer.eos_token_id) + 1]
 
-        gen_ids = out[0, inputs.input_ids.shape[1]:].tolist()
-        if self.tokenizer.eos_token_id in gen_ids:
-            gen_ids = gen_ids[:gen_ids.index(self.tokenizer.eos_token_id) + 1]
-
-        eos = bool(gen_ids) and gen_ids[-1] == self.tokenizer.eos_token_id
-        stop_reason = "eos" if eos else "token_cap" if len(gen_ids) >= max_new_tokens else "missing_eos"
+        eos = bool(out_ids) and out_ids[-1] == self.tokenizer.eos_token_id
+        stop_reason = "eos" if eos else "token_cap" if len(out_ids) >= max_new_tokens else "missing_eos"
         closing = self.tokenizer.convert_tokens_to_ids("</think>")
         opening = self.tokenizer.convert_tokens_to_ids("<think>")
 
         if enable_thinking:
-            thinking_tokens = gen_ids.index(closing) if closing in gen_ids else len(gen_ids) - int(eos)
+            thinking_tokens = out_ids.index(closing) if closing in out_ids else len(out_ids) - int(eos)
             if stop_reason != "eos":
                 format_status = stop_reason
-            elif gen_ids.count(closing) != 1 or opening in gen_ids:
+            elif out_ids.count(closing) != 1 or opening in out_ids:
                 format_status = "invalid_thinking"
             else:
                 format_status = "ok"
-            answer_ids = gen_ids[thinking_tokens + 1:-1] if format_status == "ok" else []
+            answer_ids = out_ids[thinking_tokens + 1:-1] if format_status == "ok" else []
         else:
             thinking_tokens = 0
             format_status = "ok" if eos else stop_reason
-            answer_ids = gen_ids[:-1] if eos else gen_ids
+            answer_ids = out_ids[:-1] if eos else out_ids
 
-        text = self.tokenizer.decode(gen_ids, skip_special_tokens=False)
+        text = self.tokenizer.decode(out_ids, skip_special_tokens=False)
         answer_text = self.tokenizer.decode(answer_ids, skip_special_tokens=False).strip()
 
         telemetry = {
@@ -248,19 +267,22 @@ class V8DeploymentRuntime:
             "route": route,
             "route_reason": route_reason,
             "domain": domain,
+            "user_turns": int(user_turns),
             "enable_thinking": bool(enable_thinking),
             "max_new_tokens": int(max_new_tokens),
             "do_sample": bool(do_sample),
             "gate_scale": 0.0 if route == "b0_bypass" else self.gate_scale,
             "weights_sha256": self.weights_sha256,
+            "prompt_tokens": int(prompt_tokens),
             "thinking_tokens": int(thinking_tokens),
-            "total_completion_tokens": len(gen_ids),
+            "total_completion_tokens": len(out_ids),
             "stop_reason": stop_reason,
             "format_status": format_status,
             "seconds": float(elapsed),
         }
         if self.telemetry_path is not None:
-            append_telemetry(self.telemetry_path, telemetry)
+            with self._telemetry_lock:
+                append_telemetry(self.telemetry_path, telemetry)
 
         return {
             **telemetry,
@@ -268,6 +290,150 @@ class V8DeploymentRuntime:
             "answer_text": answer_text,
             "policy": asdict(self.policy) | {"checkpoint": str(self.policy.checkpoint)},
         }
+
+    @torch.inference_mode()
+    def generate_messages(
+        self,
+        messages: list[dict],
+        *,
+        enable_thinking: bool = True,
+        max_new_tokens: int = 1024,
+        domain: str = "math",
+        sampling: dict | None = None,
+        force_bypass: bool = False,
+        request_id: str | None = None,
+    ) -> dict:
+        route, route_reason, user_turns, do_sample, inputs, settings = self._prepare_inputs(
+            messages,
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            domain=domain,
+            sampling=sampling,
+            force_bypass=force_bypass,
+        )
+        prompt_len = int(inputs.input_ids.shape[1])
+        use_cuda = next(self.model.parameters()).is_cuda
+
+        with self._lock:
+            clear_v8_cache(self.model)
+            if use_cuda:
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullcontext():
+                if route == "b0_bypass":
+                    with bypass_v8(self.model):
+                        out = self.model.generate(**inputs, generation_config=settings)
+                else:
+                    out = self.model.generate(**inputs, generation_config=settings)
+            if use_cuda:
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - t0
+
+        gen_ids = out[0, prompt_len:].tolist()
+        return self._finalize_output(
+            out_ids=gen_ids,
+            prompt_tokens=prompt_len,
+            elapsed=elapsed,
+            route=route,
+            route_reason=route_reason,
+            domain=domain,
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            user_turns=user_turns,
+            request_id=request_id,
+        )
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        enable_thinking: bool = True,
+        max_new_tokens: int = 1024,
+        domain: str = "math",
+        sampling: dict | None = None,
+        force_bypass: bool = False,
+        request_id: str | None = None,
+    ) -> dict:
+        return self.generate_messages(
+            [{"role": "user", "content": prompt}],
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            domain=domain,
+            sampling=sampling,
+            force_bypass=force_bypass,
+            request_id=request_id,
+        )
+
+    def stream_messages(
+        self,
+        messages: list[dict],
+        *,
+        enable_thinking: bool = True,
+        max_new_tokens: int = 1024,
+        domain: str = "math",
+        sampling: dict | None = None,
+        force_bypass: bool = False,
+        request_id: str | None = None,
+    ):
+        """Stream decoded token deltas using TextIteratorStreamer, yielding final telemetry result."""
+        route, route_reason, user_turns, do_sample, inputs, settings = self._prepare_inputs(
+            messages,
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            domain=domain,
+            sampling=sampling,
+            force_bypass=force_bypass,
+        )
+        prompt_len = int(inputs.input_ids.shape[1])
+        use_cuda = next(self.model.parameters()).is_cuda
+        streamer = TextIteratorStreamer(self.tokenizer, skip_prompt=True, skip_special_tokens=False)
+        box: dict = {}
+
+        def _worker():
+            try:
+                with self._lock, torch.inference_mode():
+                    clear_v8_cache(self.model)
+                    if use_cuda:
+                        torch.cuda.synchronize()
+                    t0 = time.perf_counter()
+                    with torch.autocast("cuda", dtype=torch.bfloat16) if use_cuda else _nullcontext():
+                        if route == "b0_bypass":
+                            with bypass_v8(self.model):
+                                out = self.model.generate(**inputs, generation_config=settings, streamer=streamer)
+                        else:
+                            out = self.model.generate(**inputs, generation_config=settings, streamer=streamer)
+                    if use_cuda:
+                        torch.cuda.synchronize()
+                    box["elapsed"] = time.perf_counter() - t0
+                    box["out_ids"] = out[0, prompt_len:].tolist()
+            except Exception as exc:  # pragma: no cover - surfaced to caller after join
+                box["error"] = exc
+                streamer.end()
+
+        thread = threading.Thread(target=_worker, daemon=True)
+        thread.start()
+        for chunk in streamer:
+            if chunk:
+                yield {"type": "delta", "text": chunk}
+        thread.join()
+        if "error" in box:
+            raise box["error"]
+
+        result = self._finalize_output(
+            out_ids=box["out_ids"],
+            prompt_tokens=prompt_len,
+            elapsed=box["elapsed"],
+            route=route,
+            route_reason=route_reason,
+            domain=domain,
+            enable_thinking=enable_thinking,
+            max_new_tokens=max_new_tokens,
+            do_sample=do_sample,
+            user_turns=user_turns,
+            request_id=request_id,
+        )
+        yield {"type": "final", "result": result}
 
 
 class _nullcontext:

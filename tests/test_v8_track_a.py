@@ -32,10 +32,10 @@ class TestV8CapExtend(unittest.TestCase):
 
     def test_cap_extend_eos_verify_interrupt_resume_and_merge(self):
         questions = [
-            {"id": "q0", "family": "gsm1k", "prompt": "P0", "answer": "10"},
-            {"id": "q1", "family": "gsm1k", "prompt": "P1", "answer": "10"},
-            {"id": "q2", "family": "gsm1k", "prompt": "P2", "answer": "10"},
-            {"id": "q3", "family": "gsm1k", "prompt": "P3", "answer": "10"},
+            {"id": "q0", "family": "gsm1k", "category": "physics", "prompt": "P0", "answer": "10"},
+            {"id": "q1", "family": "gsm1k", "category": "chemistry", "prompt": "P1", "answer": "10"},
+            {"id": "q2", "family": "gsm1k", "category": "law", "prompt": "P2", "answer": "10"},
+            {"id": "q3", "family": "gsm1k", "category": "engineering", "prompt": "P3", "answer": "10"},
         ]
         base_records = {
             "b0": {
@@ -134,8 +134,10 @@ class TestV8CapExtend(unittest.TestCase):
             self.assertEqual(rep2["branches"]["static"]["metrics"]["overall"]["correct"], 4)
             b0_rows = read_rows(out_dir / "transfer-b0.jsonl")
             self.assertEqual([r["extended_from_cap1024"] for r in b0_rows], [False, False, True, True])
+            self.assertEqual([r.get("category") for r in b0_rows], [None, None, "law", "engineering"])
             st_rows = read_rows(out_dir / "transfer-static.jsonl")
             self.assertEqual([r["extended_from_cap1024"] for r in st_rows], [False, False, False, True])
+            self.assertEqual(st_rows[3]["category"], "engineering")
 
 
 class _DummyChoiceTokenizer:
@@ -283,6 +285,14 @@ class TestDeploymentRuntimePolicy(unittest.TestCase):
         self.assertEqual(
             rt.decide_route(enable_thinking=True, max_new_tokens=2048, domain="Computer Science", do_sample=True),
             ("v8_static", "policy_match"),
+        )
+        self.assertEqual(
+            rt.decide_route(enable_thinking=True, max_new_tokens=1024, domain="vi_math", do_sample=False, user_turns=3),
+            ("v8_static", "policy_match"),
+        )
+        self.assertEqual(
+            rt.decide_route(enable_thinking=True, max_new_tokens=1024, domain="math", do_sample=False, user_turns=7),
+            ("b0_bypass", "turns_exceed_max:7>6"),
         )
         self.assertEqual(
             rt.decide_route(enable_thinking=False, max_new_tokens=1024, domain="math", do_sample=False),

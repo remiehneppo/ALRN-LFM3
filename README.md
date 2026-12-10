@@ -16,6 +16,30 @@ uv pip install --python .venv-grpo/bin/python --index https://download.pytorch.o
 
 Dùng GPU riêng khi đo latency. Smoke ghi phiên bản thư viện, thông tin GPU, thời gian cập nhật và peak VRAM. Trên cùng môi trường, dùng lại lệnh sau khi bị ngắt để tiếp tục từ checkpoint hoàn chỉnh.
 
+## Pilot v8 (`v8-static @ 0.70`) — Triển khai & Tổng kết
+
+Checkpoint **`v8-static` seed 123 (`K=8`, `T=0`, `gate_scale=0.70`, `598K` tham số = `0.035%` backbone)** đã vượt toàn bộ cổng tổng quát hóa, mở rộng ngân sách `cap = 2.048`, ngoài miền STEM/Luật, hội thoại nhiều lượt, tiếng Việt, sampling (`temp=0.6`) và đóng gói runtime phục vụ HTTP:
+
+- **Tổng kết kiến trúc `v8` & tối ưu `v8b`:** [docs/results-v8.md](docs/results-v8.md)
+- **Xác nhận `cap = 1.024` (Math 400, GSM1k `n=1.203`, GSM-Symbolic):** [docs/results-v8-static-a070-generalization.md](docs/results-v8-static-a070-generalization.md)
+- **Sẵn sàng Pilot Hướng A (`GSM1k @ 2.048`, `BBH-Unseen6`, `MMLU-Pro 200`, `Sampling 100×3`, Runtime):** [docs/results-v8-track-a-pilot-readiness.md](docs/results-v8-track-a-pilot-readiness.md)
+- **Hoàn thiện triển khai (`MMLU-Pro @ 2.048`, `Multi-Turn`, `Tiếng Việt`, `HTTP Server`, `Telemetry`):** [docs/results-v8-pilot-deployment.md](docs/results-v8-pilot-deployment.md)
+
+```sh
+# 1. Suy luận CLI qua runtime định tuyến chính sách + telemetry JSONL
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v8_infer \
+  --prompt "What is 14 + 29?\nAfter thinking, give only the final answer." \
+  --domain math --max-new-tokens 2048 \
+  --telemetry-log runs/pilot-telemetry.jsonl
+
+# 2. Chạy OpenAI-compatible HTTP/SSE server
+HF_HUB_OFFLINE=1 .venv/bin/python -m alrn.latent.v8_server \
+  --host 127.0.0.1 --port 8080 --telemetry-log runs/pilot-telemetry.jsonl
+
+# 3. Xem thống kê & cảnh báo telemetry
+.venv/bin/python -m alrn.latent.v8_telemetry --log runs/pilot-telemetry.jsonl
+```
+
 ## Pilot v7a
 
 Xem [kết quả V7a đến hiện tại và điểm tiếp tục nghiên cứu](docs/v7-roadmap-plan.md#kết-quả-v7a-hiện-tại-và-điểm-tiếp-tục-nghiên-cứu).

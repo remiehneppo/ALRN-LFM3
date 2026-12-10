@@ -175,6 +175,9 @@ def extend_cap_hits(
                 "branch": branch,
                 "extended_from_cap1024": True,
             }
+            for extra in ("template_id", "instance", "original_id", "original_in_math400", "task", "category"):
+                if extra in row and extra not in rec:
+                    rec[extra] = row[extra]
             journal.record(branch, rec, comp_text)
             done[branch][qid] = rec
             done_comps[branch][qid] = comp_text
